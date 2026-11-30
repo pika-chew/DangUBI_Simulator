@@ -13,7 +13,7 @@ export type RegistrySummary={active:number;max_active:number;status:Record<strin
 export type OperationStatus={state:"stopped"|"running"|"pausing"|"paused"|"stopping";running:boolean;settings:OperationSettings|null;last_stop:null|"graceful"|"abnormal";
   stop_reason:string|null;error:string|null;virtual_checkpoint_ms:number|null;window_end_ms?:number|null;session_started_at:string|null;
   live:{state?:string;stopping?:boolean;stop_reason?:string|null;recovering?:boolean;vehicles?:number;virtual_anchor_ms?:number;virtual_now_ms?:number;
-    driving_now?:number;memory?:{rss_bytes:number;limit_bytes:number;warn_bytes:number;warning:boolean}|null;focus?:{start:string;end:string;target_percent:number;planned_percent:number;window_planned_percent:number;actual_percent:number}|null;
+    driving_now?:number;memory?:{rss_bytes:number;limit_bytes:number;warn_bytes:number;warning:boolean;limit_source?:"setting"|"default"|"container"}|null;focus?:{start:string;end:string;target_percent:number;planned_percent:number;window_planned_percent:number;actual_percent:number}|null;
     mqtt?:Record<string,number|null>;result?:{processed_messages:number;confirmed_messages:number;trip_count:number;microtrip_count:number;
       recovered_trips:number;payload_bytes:number;simulation_time_ms:number;samples:{vehicle_alias:string;client_id:string;topic:string;message:string}[]}};
   registry:RegistrySummary;recovery?:{trips:number;settings:OperationSettings|null}|null;

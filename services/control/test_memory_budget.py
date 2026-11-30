@@ -14,8 +14,9 @@ from services.control.schedule import KST
 from services.control.test_operation_runtime import SHORT, WORKER, validate, wait_for
 
 
-def test_limit_warning_and_worker_share(monkeypatch):
+def test_limit_warning_and_worker_share(monkeypatch, tmp_path):
     monkeypatch.delenv("DANGUBI_MEMORY_LIMIT_GIB", raising=False)
+    monkeypatch.setattr(memory_budget, "CGROUP_LIMIT_FILES", (tmp_path / "none",))  # 시험 기기의 컨테이너 한도에 영향받지 않게
     assert memory_limit_bytes() == 12 * GIB and warn_bytes() == 9 * GIB
     env = worker_env(4)
     share = (12 * GIB - int(1.5 * GIB)) // 4  # 제어 서버 몫을 뺀 나머지를 Worker 수로 나눈다
@@ -26,6 +27,35 @@ def test_limit_warning_and_worker_share(monkeypatch):
     for bad in ("abc", "0.5", "1000"):
         monkeypatch.setenv("DANGUBI_MEMORY_LIMIT_GIB", bad)
         assert memory_limit_bytes() == 12 * GIB
+
+
+def test_container_limit_lowers_internal_limit_only(tmp_path, monkeypatch):
+    """cgroup 한도 파일: v2 → v1 순서로 읽고, 없거나 'max'면 설정·기본값 그대로. 한도가 더 작을 때만 줄인다."""
+    monkeypatch.delenv("DANGUBI_MEMORY_LIMIT_GIB", raising=False)
+    v2, v1 = tmp_path / "memory.max", tmp_path / "memory.limit_in_bytes"
+    files = (v2, v1)
+    info = memory_budget.memory_limit_info
+    assert info(files) == (12 * GIB, "default")                   # 파일 없음(Windows·컨테이너 밖)
+    v2.write_text("max\n")
+    assert info(files) == (12 * GIB, "default")                   # cgroup v2 한도 없음
+    v2.write_text(str(4 * GIB))
+    assert info(files) == (3 * GIB, "container")                  # 4g − 여유 1GiB
+    v2.write_text(str(12 * GIB))
+    assert info(files) == (12 * GIB - int(12 * GIB * 0.15), "container")  # 12g − 15%(1.8GiB) = 10.2GiB
+    v2.write_text(str(32 * GIB))
+    assert info(files) == (12 * GIB, "default")                   # 한도가 넉넉하면 늘리지 않는다
+    monkeypatch.setenv("DANGUBI_MEMORY_LIMIT_GIB", "8")
+    assert info(files) == (8 * GIB, "setting")
+    v2.unlink()
+    v1.write_text("9223372036854771712")                          # cgroup v1 한도 없음 값
+    assert info(files) == (8 * GIB, "setting")
+    v1.write_text(str(6 * GIB))
+    assert info(files) == (5 * GIB, "container")
+    v1.write_text("garbage")
+    assert info(files) == (8 * GIB, "setting")
+    monkeypatch.setattr(memory_budget, "CGROUP_LIMIT_FILES", files)
+    v1.write_text(str(6 * GIB))
+    assert memory_limit_bytes() == 5 * GIB and worker_env(4)["GOMEMLIMIT"] == f"{(5 * GIB - int(1.5 * GIB)) // 4 // 1024 ** 2}MiB"
 
 
 def test_process_rss_reads_current_process():

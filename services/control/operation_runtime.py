@@ -21,7 +21,7 @@ import time
 from services.control.bounded_schedule import BoundedSchedule
 from services.control.generation_pool import GenerationPool
 from services.control.generation_session import GenerationFailure
-from services.control.memory_budget import memory_limit_bytes, total_rss, warn_bytes
+from services.control.memory_budget import memory_limit_info, total_rss, warn_bytes
 from services.control.message_codec import with_vehicle_id
 from services.control.mqtt_bridge import MQTTBridge, MQTTFailure, mqtt_destination
 from services.control.operation_plan import (MAX_OPERATION_VEHICLES, MIN_PARKING_MS, FocusPlanner, OperationSettings, day_of,
@@ -544,7 +544,7 @@ class OperationController:
                             finish_removal(vehicle)
                     restart["flag"] = True
 
-        memory_limit = memory_limit_bytes()
+        memory_limit, memory_source = memory_limit_info()  # 컨테이너 한도가 더 작으면 그에 맞춘 값
         memory_warn = warn_bytes(memory_limit)
         memory_warned = [False]
 
@@ -554,7 +554,8 @@ class OperationController:
             if rss is None:
                 live["memory"] = None
                 return
-            live["memory"] = {"rss_bytes": rss, "limit_bytes": memory_limit, "warn_bytes": memory_warn, "warning": rss >= memory_warn}
+            live["memory"] = {"rss_bytes": rss, "limit_bytes": memory_limit, "warn_bytes": memory_warn, "warning": rss >= memory_warn,
+                              "limit_source": memory_source}
             if rss >= memory_warn and not memory_warned[0]:
                 memory_warned[0] = True
                 registry.add_event("memory_warning", {"rss_bytes": rss, "warn_bytes": memory_warn, "limit_bytes": memory_limit})
