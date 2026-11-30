@@ -4,6 +4,7 @@ import hashlib
 import threading
 import time
 from services.control.generation_session import GenerationSession,GenerationFailure
+from services.control.memory_budget import worker_env
 
 
 def owner_for(vehicle,count):
@@ -24,7 +25,9 @@ class GenerationPool:
         self.active_workers=0;self.peak_active_workers=0;self.work_ms=[0.0]*count
         try:
             for i in range(count):
-                s=session_factory(worker,PoolJob(job,self.cancelled));self.sessions.append(s)
+                # 실제 Worker에는 메모리 상한에서 나눈 계획 캐시 예산을 준다(시험용 대체 세션은 그대로).
+                extra={"env":worker_env(count)} if session_factory is GenerationSession else {}
+                s=session_factory(worker,PoolJob(job,self.cancelled),**extra);self.sessions.append(s)
                 with manager.lock:job.processes.append(s.process)
                 self.executors.append(ThreadPoolExecutor(max_workers=1,thread_name_prefix=f"generation-{i}"))
         except BaseException:
@@ -43,7 +46,7 @@ class GenerationPool:
     @property
     def stats(self):
         rows=[s.stats.copy() for s in self.sessions]
-        keys=["process_starts","page_requests","batch_requests","plan_builds","cache_hits","cache_evictions","cache_entries","cache_estimated_bytes","cache_max_entries","cache_max_estimated_bytes","peak_cache_estimated_bytes","peak_heap_alloc_bytes",
+        keys=["process_starts","page_requests","batch_requests","plan_builds","cache_hits","cache_evictions","cache_rejections","cache_releases","cache_entries","cache_estimated_bytes","cache_max_entries","cache_max_estimated_bytes","peak_cache_estimated_bytes","peak_heap_alloc_bytes",
               "page_roundtrip_ms","request_write_ms","response_wait_ms","response_decode_ms","worker_identity_ms","worker_compute_ms","worker_serialize_ms","worker_stats_ms",
               "prepared_trip_hits","prepared_trip_misses","schedule_context_ms","checkpoint_restore_ms","request_payload_ms","checkpoint_update_ms"]
         timing=dict(generation_task_ms=sum(self.work_ms))

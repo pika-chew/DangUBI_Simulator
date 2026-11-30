@@ -152,8 +152,8 @@ class Sampler:
         result = live.get("result") or {}
         self.rows.append({"elapsed_s": round(elapsed, 1), "rss_bytes": rss, "cpu_seconds": round(cpu, 2), "cpu_by_role": by_role, "status_ms": round(status_ms, 1),
                           "processed": result.get("processed_messages", 0), "driving_now": live.get("driving_now"),
-                          "virtual_now_ms": live.get("virtual_now_ms"), "focus": live.get("focus"),
-                          "pool": {k: v for k, v in POOLS[-1].stats.items() if k in ("plan_builds", "cache_hits", "cache_evictions", "cache_entries", "page_requests", "batch_requests", "worker_compute_ms", "page_roundtrip_ms", "generation_task_ms")} if POOLS else None})
+                          "virtual_now_ms": live.get("virtual_now_ms"), "focus": live.get("focus"), "memory": live.get("memory"),
+                          "pool": {k: v for k, v in POOLS[-1].stats.items() if k in ("plan_builds", "cache_hits", "cache_evictions", "cache_rejections", "cache_releases", "cache_entries", "cache_estimated_bytes", "cache_max_estimated_bytes", "page_requests", "batch_requests", "worker_compute_ms", "page_roundtrip_ms", "generation_task_ms")} if POOLS else None})
 
     def run(self):
         started = time.monotonic()

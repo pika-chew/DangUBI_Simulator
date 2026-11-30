@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"os"
 	"runtime"
+	"strconv"
 	"time"
 	"unsafe"
 )
@@ -16,17 +18,35 @@ import (
 const scheduleCacheLimit = 1024
 const scheduleCacheBytes = 32 * 1024 * 1024
 
+// 묶음 생성(상시 운영)의 기본 보유 추정량. 제어기가 메모리 상한에서 Worker별 몫을 DANGUBI_PLAN_CACHE_BYTES로 준다.
+const batchCacheBytes = 512 * 1024 * 1024
+
+// 보호 모드에서 이 시간 넘게 쓰이지 않은 계획만 밀어낸다(그 밖에는 새 계획을 보관하지 않는다).
+const protectedIdle = time.Minute
+
+func batchCacheBudget() int {
+	if value, err := strconv.Atoi(os.Getenv("DANGUBI_PLAN_CACHE_BYTES")); err == nil && value >= 1<<20 {
+		return value
+	}
+	return batchCacheBytes
+}
+
 type cachedSchedule struct {
 	request Request
 	bytes   int
 	node    *list.Element
+	used    time.Time
 }
 type scheduledCache struct {
-	entries                         map[ScheduledInput]cachedSchedule
-	lru                             list.List
-	maxEntries, maxBytes            int
-	hits, misses, evictions         int
-	bytes                           int
+	entries                 map[ScheduledInput]cachedSchedule
+	lru                     list.List
+	maxEntries, maxBytes    int
+	hits, misses, evictions int
+	rejections, releases    int
+	bytes                   int
+	// protect: 순환 요청에서 LRU가 진행 중 운행을 밀어내 적중이 0으로 무너지는 것을 막는다.
+	protect                         bool
+	clock                           func() time.Time
 	computeNS, serializeNS, statsNS int64
 }
 
@@ -42,9 +62,12 @@ func scheduleKey(s ScheduledInput) ScheduledInput {
 }
 func (c *scheduledCache) request(s ScheduledInput, r Request) Request {
 
-	if hit, ok := c.entries[scheduleKey(s)]; ok {
+	key := scheduleKey(s)
+	if hit, ok := c.entries[key]; ok {
 		c.hits++
 		c.lru.MoveToBack(hit.node)
+		hit.used = c.now()
+		c.entries[key] = hit
 		return hit.request
 	}
 	c.misses++
@@ -75,16 +98,40 @@ func (c *scheduledCache) retain(s ScheduledInput, r Request) {
 	if size > budget {
 		return
 	}
+	now := c.now()
 	for len(c.entries) >= entries || c.bytes+size > budget {
 		oldest := c.lru.Front()
 		key := oldest.Value.(ScheduledInput)
+		if c.protect && now.Sub(c.entries[key].used) < protectedIdle {
+			// 보관 중인 계획이 모두 최근에 쓰였다: 밀어내지 않고 새 계획은 매번 계산한다.
+			c.rejections++
+			return
+		}
 		c.bytes -= c.entries[key].bytes
 		delete(c.entries, key)
 		c.lru.Remove(oldest)
 		c.evictions++
 	}
-	c.entries[key] = cachedSchedule{r, size, c.lru.PushBack(key)}
+	c.entries[key] = cachedSchedule{r, size, c.lru.PushBack(key), now}
 	c.bytes += size
+}
+
+// release는 종료 Trip까지 만든 운행의 계획을 비운다. 같은 운행을 다시 요청하면 새로 계산한다.
+func (c *scheduledCache) release(s ScheduledInput) {
+	key := scheduleKey(s)
+	if hit, ok := c.entries[key]; ok {
+		c.bytes -= hit.bytes
+		c.lru.Remove(hit.node)
+		delete(c.entries, key)
+		c.releases++
+	}
+}
+
+func (c *scheduledCache) now() time.Time {
+	if c.clock != nil {
+		return c.clock()
+	}
+	return time.Now()
 }
 func (c *scheduledCache) limits() (int, int) {
 	if c.maxEntries > 0 {
@@ -98,12 +145,13 @@ func (c *scheduledCache) stats() map[string]any {
 	runtime.ReadMemStats(&m)
 	c.statsNS += time.Since(started).Nanoseconds()
 	entries, budget := c.limits()
-	return map[string]any{"cache_hits": c.hits, "plan_builds": c.misses, "cache_evictions": c.evictions, "cache_entries": len(c.entries), "cache_estimated_bytes": c.bytes, "cache_max_entries": entries, "cache_max_estimated_bytes": budget, "heap_alloc_bytes": m.HeapAlloc, "heap_sys_bytes": m.HeapSys,
+	return map[string]any{"cache_hits": c.hits, "plan_builds": c.misses, "cache_evictions": c.evictions, "cache_rejections": c.rejections, "cache_releases": c.releases, "cache_entries": len(c.entries), "cache_estimated_bytes": c.bytes, "cache_max_entries": entries, "cache_max_estimated_bytes": budget, "heap_alloc_bytes": m.HeapAlloc, "heap_sys_bytes": m.HeapSys,
 		"worker_compute_ms": float64(c.computeNS) / 1e6, "worker_serialize_ms": float64(c.serializeNS) / 1e6, "worker_stats_ms": float64(c.statsNS) / 1e6}
 }
 func serveScheduleStream(input io.Reader, w io.Writer) {
 	enc := json.NewEncoder(w)
 	cache := scheduledCache{}
+	batchBytes := batchCacheBudget()
 	if enc.Encode(map[string]any{"id": 0, "ok": true, "stats": cache.stats()}) != nil {
 		return
 	}
@@ -168,7 +216,7 @@ func serveScheduleStream(input io.Reader, w io.Writer) {
 				fail("생성 묶음 예산을 확인하세요.")
 				return
 			}
-			cache.maxEntries, cache.maxBytes = 25000, 512*1024*1024
+			cache.maxEntries, cache.maxBytes, cache.protect = 25000, batchBytes, true
 			pages := make([]map[string]any, 0, len(cmd.Pages))
 			for i := range cmd.Pages {
 				value, err := executionPage(&cmd.Pages[i], &cache, budget/len(cmd.Pages))
@@ -229,6 +277,9 @@ func executionPage(s *ScheduledInput, cache *scheduledCache, budget int) (map[st
 	page.Messages = page.Messages[:keep]
 	if int64(s.Offset+keep) < page.MicroCount {
 		page.Trip = nil
+	}
+	if page.Trip != nil {
+		cache.release(*s)
 	}
 	// 실행 응답에는 그래프와 중간 이벤트 설명을 싣지 않는다. OBD 본문은 조회와 공유한다.
 	value := map[string]any{"model": page.Model, "messages": page.Messages, "microtrip_count": page.MicroCount, "trip": page.Trip, "synthetic_trip": page.Synthetic, "final_lat": page.FinalLat, "final_lon": page.FinalLon, "final_odometer_m": page.FinalOdometer, "final_coolant_c": page.FinalCoolant, "final_heading_rad": page.FinalHeading}

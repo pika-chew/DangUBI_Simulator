@@ -139,7 +139,9 @@ def wait_for(predicate, timeout=30):
 
 def state(reg, vehicle=1):
     with sqlite3.connect(reg.path) as con:
-        return con.execute("SELECT trip, confirmed_ts, last_end_ms FROM vehicle_state WHERE id=?", (vehicle,)).fetchone()
+        # 확인 시각은 좁은 표(vehicle_progress)를 먼저, 없으면 이전 칸을 읽는다(제품 읽기와 같은 규칙).
+        return con.execute("""SELECT s.trip, COALESCE(p.confirmed_ts, s.confirmed_ts), s.last_end_ms FROM vehicle_state s
+            LEFT JOIN vehicle_progress p ON p.id=s.id WHERE s.id=?""", (vehicle,)).fetchone()
 
 
 @pytest.mark.skipif(not WORKER.is_file(), reason="Worker 필요")
@@ -609,3 +611,16 @@ def test_raw_vin_mqtt_pause_resume_end_trip_and_history_identity(tmp_path, fixtu
     assert page["vehicleId"] == raw and not any("송신 식별자 기록이 없어" in w for w in page["warnings"])
     assert [m["ts"] for m in page["messages"]] == [m["ts"] for m in mine[:-1]]
     assert page["trip"]["pld"] == mine[-1]["pld"]  # 조회 재생성 = 실제 전송
+
+
+def test_operation_client_group_separates_servers(monkeypatch):
+    """같은 AWS 계정의 두 서버가 상시 운영을 동시에 돌릴 때 Client ID가 겹치지 않게 서버 구분을 넣는다."""
+    from services.control.operation_runtime import client_id
+    monkeypatch.delenv("DANGUBI_OPERATION_CLIENT_GROUP", raising=False)
+    assert client_id(0) == "sim-ops-main-c001"
+    monkeypatch.setenv("DANGUBI_OPERATION_CLIENT_GROUP", "ops-oci")
+    assert client_id(499) == "sim-ops-oci-c500"  # AWS 정책 sim-*-c??? 안
+    for bad in ("OPS", "ops_oci", "-ops", "a" * 41):
+        monkeypatch.setenv("DANGUBI_OPERATION_CLIENT_GROUP", bad)
+        with pytest.raises(RuntimeError):
+            client_id(0)

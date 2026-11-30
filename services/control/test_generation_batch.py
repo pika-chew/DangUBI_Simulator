@@ -21,7 +21,8 @@ REFERENCE=Path(os.environ.get("DANGUBI_REFERENCE_WORKER",WORKER))
 
 @pytest.mark.parametrize("workers",[1,2,4])
 @pytest.mark.parametrize("force",[False,True])
-def test_batch_matches_individual_messages_and_final_state(monkeypatch,workers,force):
+@pytest.mark.parametrize("page",[1,2,15])
+def test_batch_matches_individual_messages_and_final_state(monkeypatch,workers,force,page):
     req=FleetRequest(execution_profile="operations",vehicle_count=8,interval_ms=70000,
         measurement=dict(start="2026-11-19T08:00:00+09:00",end="2026-11-19T08:34:30+09:00"))
     def trips(req,vehicle,fixed):
@@ -48,15 +49,16 @@ def test_batch_matches_individual_messages_and_final_state(monkeypatch,workers,f
     pool=GenerationPool(WORKER,job,SimpleNamespace(lock=threading.RLock()),workers)
     data=dict(execution_profile="operations",assignments=[dict(vehicle_id=v) for v in stream.assigned],
         trip_provider=stream.trips,generate=stream.generate,generate_batch=stream.generate_many,
-        config=dict(interval_ms=req.interval_ms),measurement_start_ms=stream.start,realtime=False,
-        generation_queue_messages=18,generation_queue_bytes=4194304)
+        config=dict(interval_ms=req.interval_ms),measurement_start_ms=stream.start,realtime=False,page_messages=page,
+        generation_queue_messages=max(18,(8+2)*(page+1)),generation_queue_bytes=4194304)
     queue=BoundedSchedule(data,pool,lambda due=None:True,{})
     try:
         actual=list(queue)
         assert actual==sorted(expected,key=lambda r:(r[0],r[1]))
         assert {k:v["final"] for k,v in stream.cursors.items()}=={k:v["final"] for k,v in reference.cursors.items()}
         assert pool.stats["batch_requests"]>0
-        assert queue.stats["peak_reserved_messages"]<=18
+        assert queue.stats["page_limit"]==page
+        assert queue.stats["peak_reserved_messages"]<=max(18,(8+2)*(page+1))
         assert queue.stats["peak_reserved_bytes"]<=4194304
     finally:
         queue.close();pool.close()
@@ -105,3 +107,39 @@ def test_stop_during_batch_releases_reservations_and_emits_nothing():
     finally:
         queue.close();pool.close()
     assert queue.stats["reserved_messages"]==queue.stats["reserved_bytes"]==0
+
+
+def test_operations_page_bundle_releases_each_message_at_its_time_and_retire_discards_rest():
+    """1-A: 한 번에 15건을 받아도 각 메시지는 자기 시각의 gate를 지난 뒤에만 나가고, 제외한 차량의 남은 대기 메시지는 버린다."""
+    from services.control.operation_runtime import operation_queue_budget
+    job=SimpleNamespace(stop_requested=False,pause_requested=False)
+    pool=FakePool(2,job)
+    starts={f"v{i:06d}":i*500 for i in range(6)}
+    count=40
+    clock={"now":0};result={"simulation_time_ms":0};pages=[]
+    def gate(due=None):  # 가짜 시계: 요청한 시각까지 시간이 흐른 것으로 본다
+        if due is not None and due>clock["now"]:clock["now"]=due
+        result["simulation_time_ms"]=clock["now"];return True
+    def trips(v):yield dict(trip_key=v,start_ms=starts[v],end_ms=starts[v]+count*2000,observed_start_ms=starts[v],observed_end_ms=starts[v]+count*2000)
+    def generate(v,key,offset,session=None,limit=1):
+        pages.append((v,limit));base=starts[v]
+        messages=[dict(ty=4,ts=base+i*2000,pld={}) for i in range(offset,min(count,offset+limit))]
+        return dict(status="generated_local_only",messages=messages,has_more=offset+len(messages)<count,
+                    trip=dict(ty=3,ts=base+count*2000,pld={}),synthetic_trip=False)
+    def batch(requests,session):return [generate(v,k,o,limit=l) for v,k,o,l in requests]
+    data=dict(execution_profile="operations",page_messages=15,assignments=[dict(vehicle_id=v) for v in starts],
+        trip_provider=trips,generate=generate,generate_batch=batch,config=dict(interval_ms=2000),
+        measurement_start_ms=0,realtime=True,**operation_queue_budget(len(starts),2))
+    queue=BoundedSchedule(data,pool,gate,result)
+    rows=[]
+    try:
+        for ts,v,message,synthetic in queue:
+            rows.append((ts,v,clock["now"]))
+            if v=="v000005" and ts==starts[v]:queue.retire(v)  # 첫 메시지 직후 제외: 남은 14건은 나가지 않는다
+    finally:queue.close();pool.close()
+    assert all(now>=ts for ts,_,now in rows)                   # 시각보다 먼저 나간 메시지 0건
+    assert [(ts,v) for ts,v,_ in rows]==sorted((ts,v) for ts,v,_ in rows)
+    assert [ts for ts,v,_ in rows if v=="v000005"]==[starts["v000005"]]
+    assert len(rows)==5*(count+1)+1
+    assert all(limit==15 for _,limit in pages)
+    assert len([1 for v,_ in pages if v=="v000000"])==4         # 40건: 15+15+10, 종료 Trip 1회(1건씩이면 41회)

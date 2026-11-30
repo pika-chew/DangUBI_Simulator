@@ -114,6 +114,10 @@ class Registry:
                 CREATE TABLE IF NOT EXISTS vehicle_state (
                     id INTEGER PRIMARY KEY REFERENCES vehicles(id), start_day TEXT NOT NULL,
                     last_end_ms INTEGER, final TEXT, trip TEXT, confirmed_ts INTEGER, updated_at TEXT NOT NULL);
+                -- 운행 중 마지막 확인 시각만 담는 좁은 표. 5초 체크포인트가 운행 JSON이 든 vehicle_state 행을 다시 쓰지 않게 한다.
+                -- 읽기는 이 표를 먼저, 없으면 vehicle_state.confirmed_ts(이전 기록)를 쓴다.
+                CREATE TABLE IF NOT EXISTS vehicle_progress (
+                    id INTEGER PRIMARY KEY REFERENCES vehicles(id), confirmed_ts INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS operation_events (
                     id INTEGER PRIMARY KEY, at TEXT NOT NULL, kind TEXT NOT NULL, detail TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS trip_settings (
@@ -248,7 +252,7 @@ class Registry:
         stamp = now()
         with self.lock, self.connect() as con:
             for vehicle in dict.fromkeys(ids):
-                row = con.execute("SELECT v.status, s.trip, s.confirmed_ts FROM vehicles v LEFT JOIN vehicle_state s ON s.id=v.id WHERE v.id=?", (vehicle,)).fetchone()
+                row = con.execute("SELECT v.status, s.trip, COALESCE(p.confirmed_ts, s.confirmed_ts) AS confirmed_ts FROM vehicles v LEFT JOIN vehicle_state s ON s.id=v.id LEFT JOIN vehicle_progress p ON p.id=s.id WHERE v.id=?", (vehicle,)).fetchone()
                 if row is None or row["status"] != "cleanup_hold":
                     continue
                 if action == "drop":
@@ -258,6 +262,7 @@ class Registry:
                         con.execute("UPDATE trip_history SET status='lost', confirmed_ts=?, finished_at=? WHERE vehicle_id=? AND trip_key=?",
                                     (row["confirmed_ts"], stamp, vehicle, trip["key"]))
                     con.execute("UPDATE vehicle_state SET trip=NULL, confirmed_ts=NULL, updated_at=? WHERE id=?", (stamp, vehicle))
+                    con.execute("DELETE FROM vehicle_progress WHERE id=?", (vehicle,))
                 con.execute("UPDATE vehicles SET status=?, status_at=? WHERE id=?", ("removed" if action == "drop" else "removing", stamp, vehicle))
                 changed += 1
         return {"changed": changed, "action": action}
@@ -298,13 +303,17 @@ class Registry:
             raise RegistryError("임시 송신 경로는 시뮬레이터 합성 VIN만 지원합니다.")
         return raw
 
-    def session_vehicles(self) -> list[dict]:
-        """운영에 넣을 차량과 실행 내부의 송신 식별자를 반환한다."""
+    def session_vehicles(self, statuses=("ready", "driving", "removing")) -> list[dict]:
+        """운영에 넣을 차량과 실행 내부의 송신 식별자를 반환한다. statuses로 상태를 좁히면 운영 중 변경 확인이 가볍다."""
+        allowed = [s for s in statuses if s in ("ready", "driving", "removing")]
+        if not allowed:
+            return []
+        marks = ",".join("?" * len(allowed))
         with self.connect() as con:
             rows = con.execute("""SELECT v.id, v.vin, v.pseudonym, v.status, v.pattern, v.anomaly_eligible, v.traits,
-                s.start_day, s.last_end_ms, s.final, s.trip, s.confirmed_ts
-                FROM vehicles v LEFT JOIN vehicle_state s ON s.id=v.id
-                WHERE v.pseudonym IS NOT NULL AND v.status IN ('ready','driving','removing') ORDER BY v.id""").fetchall()
+                s.start_day, s.last_end_ms, s.final, s.trip, COALESCE(p.confirmed_ts, s.confirmed_ts) AS confirmed_ts
+                FROM vehicles v LEFT JOIN vehicle_state s ON s.id=v.id LEFT JOIN vehicle_progress p ON p.id=s.id
+                WHERE v.pseudonym IS NOT NULL AND v.status IN (""" + marks + """) ORDER BY v.id""", allowed).fetchall()
         return [self._session_row(r) for r in rows]
 
     def recovery_trips(self):
@@ -356,6 +365,7 @@ class Registry:
         stamp = now()
         with self.connect() as con:
             con.execute("UPDATE vehicle_state SET trip=?, confirmed_ts=NULL, updated_at=? WHERE id=?", (json.dumps(trip), stamp, vehicle))
+            con.execute("DELETE FROM vehicle_progress WHERE id=?", (vehicle,))
             self._insert_history(con, vehicle, trip, "sending", session, stamp)
 
     @staticmethod
@@ -381,7 +391,7 @@ class Registry:
 
     def _backfill_history(self, con):
         """이력 기능 이전에 시작돼 아직 끝나지 않은 운행은 저장된 시작 기록으로 이력을 만든다(복구 대기)."""
-        rows = con.execute("""SELECT s.id, s.trip, s.confirmed_ts FROM vehicle_state s
+        rows = con.execute("""SELECT s.id, s.trip, COALESCE(p.confirmed_ts, s.confirmed_ts) AS confirmed_ts FROM vehicle_state s LEFT JOIN vehicle_progress p ON p.id=s.id
             WHERE s.trip IS NOT NULL AND NOT EXISTS (SELECT 1 FROM trip_history h WHERE h.vehicle_id=s.id
             AND h.trip_key=json_extract(s.trip, '$.key'))""").fetchall()
         for row in rows:
@@ -390,7 +400,7 @@ class Registry:
     def mark_history_interrupted(self):
         """비정상 종료: 전송 중이던 운행을 '중단·복구 대기'로 바꾸고 마지막 확인 시각을 옮겨 둔다."""
         with self.connect() as con:
-            con.execute("""UPDATE trip_history SET status='interrupted', confirmed_ts=(SELECT s.confirmed_ts FROM vehicle_state s
+            con.execute("""UPDATE trip_history SET status='interrupted', confirmed_ts=(SELECT COALESCE(p.confirmed_ts, s.confirmed_ts) FROM vehicle_state s LEFT JOIN vehicle_progress p ON p.id=s.id
                 WHERE s.id=trip_history.vehicle_id AND json_extract(s.trip, '$.key')=trip_history.trip_key)
                 WHERE status='sending'""")
 
@@ -422,6 +432,7 @@ class Registry:
         """메시지를 보내기 전에 버린 운행의 시작 기록을 지운다(복구 대상 아님)."""
         with self.connect() as con:
             con.execute("UPDATE vehicle_state SET trip=NULL, confirmed_ts=NULL, updated_at=? WHERE id=?", (now(), vehicle))
+            con.execute("DELETE FROM vehicle_progress WHERE id=?", (vehicle,))
 
     def save_confirmed(self, progress: dict):
         """{차량: 마지막 PUBACK 확인 메시지 ts} 체크포인트."""
@@ -429,16 +440,17 @@ class Registry:
             return
         stamp = now()
         with self.connect() as con:
-            con.executemany("UPDATE vehicle_state SET confirmed_ts=?, updated_at=? WHERE id=? AND trip IS NOT NULL",
-                            [(ts, stamp, vehicle) for vehicle, ts in progress.items()])
+            con.executemany("INSERT INTO vehicle_progress(id, confirmed_ts) SELECT ?, ? WHERE EXISTS (SELECT 1 FROM vehicle_state WHERE id=? AND trip IS NOT NULL) ON CONFLICT(id) DO UPDATE SET confirmed_ts=excluded.confirmed_ts",
+                            [(vehicle, ts, vehicle) for vehicle, ts in progress.items()])
 
     def save_checkpoint(self, virtual_ms: int, progress: dict, state: str | None = None):
         """가상시각과 차량별 확인 지점을 한 트랜잭션에 보관한다."""
         stamp = now()
         with self.connect() as con:
             if progress:
-                con.executemany("UPDATE vehicle_state SET confirmed_ts=?, updated_at=? WHERE id=? AND trip IS NOT NULL",
-                                [(ts, stamp, vehicle) for vehicle, ts in progress.items()])
+                # 운행 중인 차량의 확인 시각만 좁은 표에 쓴다(운행 JSON 행은 다시 쓰지 않는다).
+                con.executemany("INSERT INTO vehicle_progress(id, confirmed_ts) SELECT ?, ? WHERE EXISTS (SELECT 1 FROM vehicle_state WHERE id=? AND trip IS NOT NULL) ON CONFLICT(id) DO UPDATE SET confirmed_ts=excluded.confirmed_ts",
+                                [(vehicle, ts, vehicle) for vehicle, ts in progress.items()])
             con.execute("UPDATE operation SET virtual_checkpoint_ms=?, state=COALESCE(?,state), updated_at=? WHERE id=1",
                         (virtual_ms, state, stamp))
 
@@ -450,6 +462,7 @@ class Registry:
             key = json.loads(row["trip"])["key"] if row and row["trip"] else None
             con.execute("UPDATE vehicle_state SET trip=NULL, confirmed_ts=NULL, last_end_ms=?, final=?, updated_at=? WHERE id=?",
                         (last_end_ms, json.dumps(final), stamp, vehicle))
+            con.execute("DELETE FROM vehicle_progress WHERE id=?", (vehicle,))
             if key:
                 con.execute("UPDATE trip_history SET status='completed', confirmed_ts=?, finished_at=? WHERE vehicle_id=? AND trip_key=?",
                             (last_end_ms, stamp, vehicle, key))
@@ -553,8 +566,8 @@ class Registry:
                 midnight = datetime.combine(datetime.fromtimestamp(anchor / 1000, kst).date() + timedelta(days=1), datetime.min.time(), kst)
                 to_ms = int(midnight.timestamp() * 1000)
                 from_ms = to_ms - 7 * 86400000
-            rows = con.execute("""SELECT h.*, s.trip AS live_trip, s.confirmed_ts AS live_confirmed FROM trip_history h
-                LEFT JOIN vehicle_state s ON s.id=h.vehicle_id WHERE h.vehicle_id=? AND h.end_ms>? AND h.start_ms<?
+            rows = con.execute("""SELECT h.*, s.trip AS live_trip, COALESCE(p.confirmed_ts, s.confirmed_ts) AS live_confirmed FROM trip_history h
+                LEFT JOIN vehicle_state s ON s.id=h.vehicle_id LEFT JOIN vehicle_progress p ON p.id=s.id WHERE h.vehicle_id=? AND h.end_ms>? AND h.start_ms<?
                 ORDER BY h.start_ms LIMIT ?""", (vehicle, from_ms, to_ms, limit + 1)).fetchall()
             state = con.execute("SELECT last_end_ms FROM vehicle_state WHERE id=?", (vehicle,)).fetchone()
             since = self.meta(con, "history_since")
@@ -579,9 +592,9 @@ class Registry:
         """재생성 입력: 운행 이력 + 당시 설정·Worker 지문 + 차량 고정 특성."""
         with self.connect() as con:
             row = con.execute("""SELECT h.*, t.settings, t.worker_hash, v.anomaly_eligible, v.pseudonym, v.vin,
-                s.trip AS live_trip, s.confirmed_ts AS live_confirmed FROM trip_history h
+                s.trip AS live_trip, COALESCE(p.confirmed_ts, s.confirmed_ts) AS live_confirmed FROM trip_history h
                 JOIN trip_settings t ON t.id=h.settings_id JOIN vehicles v ON v.id=h.vehicle_id
-                LEFT JOIN vehicle_state s ON s.id=h.vehicle_id WHERE h.vehicle_id=? AND h.trip_key=?""", (vehicle, trip_key)).fetchone()
+                LEFT JOIN vehicle_state s ON s.id=h.vehicle_id LEFT JOIN vehicle_progress p ON p.id=s.id WHERE h.vehicle_id=? AND h.trip_key=?""", (vehicle, trip_key)).fetchone()
             seed = int(self.meta(con, "seed"))
         if row is None:
             raise RegistryError("운행 이력에 없는 운행입니다.")

@@ -12,6 +12,8 @@ from datetime import date, timedelta
 import hashlib
 import heapq
 import math
+import os
+import re
 from pathlib import Path
 import threading
 import time
@@ -19,6 +21,7 @@ import time
 from services.control.bounded_schedule import BoundedSchedule
 from services.control.generation_pool import GenerationPool
 from services.control.generation_session import GenerationFailure
+from services.control.memory_budget import memory_limit_bytes, total_rss, warn_bytes
 from services.control.message_codec import with_vehicle_id
 from services.control.mqtt_bridge import MQTTBridge, MQTTFailure, mqtt_destination
 from services.control.operation_plan import (MAX_OPERATION_VEHICLES, MIN_PARKING_MS, FocusPlanner, OperationSettings, day_of,
@@ -29,6 +32,10 @@ from services.control.schedule_publisher import SchedulePublisher
 
 RUN_ID = "ops-main"
 CHECKPOINT_SECONDS = 5
+# 1-A: 생성 Worker에 한 번 요청할 때 차량 한 대의 다음 메시지를 몇 건 받을지(2초 주기면 30초분).
+# 송신 시각은 바뀌지 않는다. 받은 메시지는 차량 대기열에서 각 메시지 시각까지 기다린다.
+OPERATION_PAGE_MESSAGES = 15
+QUEUE_MESSAGE_BYTES = 1024     # 대기열 바이트 예산용 메시지 1건 상한 가정(실측 평균 전송 크기 252바이트)
 INITIAL_STATE = dict(lat=37.5, lon=127.0, odometer_m=500000, coolant_c=20., heading_rad=0.)
 
 
@@ -45,8 +52,18 @@ def settings_diff(saved: dict, requested: dict) -> list[str]:
     return [SETTING_LABELS.get(k, k) for k in requested if full.get(k) != requested[k]]
 
 
+def client_group() -> str:
+    """상시 운영 Client ID의 서버 구분(DANGUBI_OPERATION_CLIENT_GROUP, 기본 ops-main).
+    같은 AWS 계정에서 두 서버가 동시에 상시 운영을 돌릴 때 서로 다른 값을 주면 같은 Client ID로 서로 끊는 일을 막는다.
+    토픽의 run 구분(ops-main)은 바꾸지 않는다. AWS 정책 패턴 sim-*-c??? 안에 들어간다."""
+    value = os.environ.get("DANGUBI_OPERATION_CLIENT_GROUP", RUN_ID)
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", value):
+        raise RuntimeError("DANGUBI_OPERATION_CLIENT_GROUP은 영문 소문자·숫자·-로 1~40자입니다.")
+    return value
+
+
 def client_id(index: int) -> str:
-    return f"sim-{RUN_ID}-c{index + 1:03d}"
+    return f"sim-{client_group()}-c{index + 1:03d}"
 
 
 class ClientLoad:
@@ -505,7 +522,9 @@ class OperationController:
         def poll_registry():
             """새로 등록된 차량을 다음 날부터 넣고, 제외 요청 차량을 정리한다."""
             known = {vs["info"]["id"]: v for v, vs in vstates.items()}
-            for info in registry.session_vehicles():
+            # 바뀔 수 있는 차량만 읽는다: 새로 준비된 차량(공석이 있을 때)과 제외 요청 차량. 명부 전체를 5초마다 읽지 않는다.
+            wanted = ("ready", "removing") if not live["stopping"] and live["vehicles"] < vehicle_limit else ("removing",)
+            for info in registry.session_vehicles(wanted):
                 vehicle = known.get(info["id"])
                 if vehicle is None and info["status"] == "ready" and not live["stopping"] and live["vehicles"] < vehicle_limit:
                     vehicle = include(info, virtual_now())
@@ -525,6 +544,23 @@ class OperationController:
                             finish_removal(vehicle)
                     restart["flag"] = True
 
+        memory_limit = memory_limit_bytes()
+        memory_warn = warn_bytes(memory_limit)
+        memory_warned = [False]
+
+        def sample_memory():
+            """제어 서버+Worker 실제 메모리. 경고선(기본 9GiB)을 넘으면 운영 기록에 한 번 남기고, 90% 아래로 내려오면 다시 감시한다."""
+            rss = total_rss(list(job.processes))
+            if rss is None:
+                live["memory"] = None
+                return
+            live["memory"] = {"rss_bytes": rss, "limit_bytes": memory_limit, "warn_bytes": memory_warn, "warning": rss >= memory_warn}
+            if rss >= memory_warn and not memory_warned[0]:
+                memory_warned[0] = True
+                registry.add_event("memory_warning", {"rss_bytes": rss, "warn_bytes": memory_warn, "limit_bytes": memory_limit})
+            elif rss < memory_warn * 0.9:
+                memory_warned[0] = False
+
         def checkpoint(force=False, state=None):
             if not force and time.monotonic() - last_checkpoint[0] < CHECKPOINT_SECONDS:
                 return
@@ -536,6 +572,7 @@ class OperationController:
             registry.save_checkpoint(max(anchor, min(current, queued_due)), progress, state)
             progress.clear()
             live["virtual_now_ms"] = current
+            sample_memory()
             live["driving_now"] = sum(1 for vs in vstates.values() if vs["active_key"] and not vs.get("removed"))
             live["focus"] = None
             if settings.traffic_focus is not None:
@@ -669,7 +706,8 @@ class OperationController:
                     "assignments": [{"vehicle_id": v} for v in vstates], "trip_provider": provider,
                     "generate": generator.generate, "generate_batch": generator.generate_many,
                     "due_offset": lambda ts: ts - anchor, "measurement_start_ms": anchor,
-                    "generation_queue_messages": 2000, "generation_queue_bytes": 8388608}
+                    "page_messages": OPERATION_PAGE_MESSAGES,
+                    **operation_queue_budget(max(vehicle_limit, len(vstates)), settings.generation_workers)}
             generation = GenerationPool(self.worker, job, _Manager(), settings.generation_workers)
             if mqtt_mode:
                 if not mqtt:
@@ -739,6 +777,17 @@ class OperationController:
             registry.update_operation(state="stopped", last_stop="graceful", error=None, stop_reason=live.get("stop_reason") or "정상 중단")
             registry.add_event("graceful_stop", {"reason": live.get("stop_reason")})
         live["state"] = "stopped"
+
+
+def operation_queue_budget(vehicle_limit, workers, page_messages=OPERATION_PAGE_MESSAGES):
+    """상시 운영 생성 대기열 예산. 모든 차량이 동시에 운행해도 차량마다 페이지 하나(메시지 page_messages건+종료 Trip)를
+    들고 있을 수 있게 잡는다. 예산이 모자라면 앞선 차량의 대기 메시지가 자리를 차지해 다음 차량이 페이지를 받지 못하고 밀린다.
+    상한일 뿐 미리 잡아 두는 메모리가 아니다. 실제 사용량은 운행 중인 차량 수에 비례한다(1건 약 1KB 실측).
+    예: 20,000대·Worker 4개 → 320,032건, 바이트 예산 약 325MiB(건당 1KB 가정 + Worker별 응답 예약 1MiB×2)."""
+    per = page_messages + 1
+    messages = max(2000, (vehicle_limit + 2) * per)
+    return {"generation_queue_messages": messages,
+            "generation_queue_bytes": max(8388608, messages * QUEUE_MESSAGE_BYTES + (workers + 2) * 2 * 1048576)}
 
 
 def initial_selection(infos, limit):

@@ -13,6 +13,8 @@ type OperationEvent={id:number;at:string;kind:string;detail:Record<string,unknow
 const statusFilters:[string,string][]=[["","전체"],["pending_pseudonym","가명 대기"],["ready","대기"],["driving","운행"],["removing","정리 중"],["cleanup_hold","정리 보류"],["removed","제외"]];
 
 /** 상시 운영: 차량 명부(VIN·가명 VIN)와 연속 운행·전송을 관리한다. 가명 VIN 생성 기능 연결 전까지 송신 식별자는 VIN이다. */
+const gib=(bytes:number)=>`${(bytes/1024**3).toFixed(1)}GiB`;
+
 export function OperationsPanel({onActivity,renderMessages}:{onActivity:(text:string)=>void;renderMessages:(messages:Message[],vehicle:string,offset?:number)=>ReactNode}) {
   const [status,setStatus]=useState<OperationStatus|null>(null);
   const [settings,setSettings]=useState<OperationSettings>(defaultOperationSettings);
@@ -99,8 +101,10 @@ export function OperationsPanel({onActivity,renderMessages}:{onActivity:(text:st
         <div><span>Trip / Microtrip</span><b>{(live?.trip_count??0).toLocaleString()} / {(live?.microtrip_count??0).toLocaleString()}</b></div>
         <div><span>복구 운행</span><b>{(live?.recovered_trips??0).toLocaleString()}</b></div>
         {running&&<div><span>지금 운행 중</span><b>{(status?.live?.driving_now??0).toLocaleString()}대</b></div>}
+        {running&&status?.live?.memory&&<div><span>메모리 <InfoHint label="메모리" text="제어 서버와 생성 Worker의 실제 사용 메모리 합계입니다. 5초마다 갱신합니다. 경고선을 넘으면 운영 기록에 남깁니다." range={`상한 ${gib(status.live.memory.limit_bytes)} · 경고 ${gib(status.live.memory.warn_bytes)}`}/></span><b>{gib(status.live.memory.rss_bytes)}</b></div>}
       </div>
       {focusNow&&<p className="context-note" role="status">집중 시간대 {focusNow.start}~{focusNow.end} · 목표 {focusNow.target_percent}% · 계획(구간 평균) {focusNow.window_planned_percent}% · 계획(현재 10분) {focusNow.planned_percent.toFixed(1)}% · <b>실제 운행 {focusNow.actual_percent}%</b> <InfoHint label="집중 시간대 비교" text="계획은 날짜별로 고정된 조정 일정의 동시 운행 비율, 실제 운행은 지금 운행 중인 차량 비율입니다. 생성·확인(PUBACK)은 위 지표를 봅니다."/></p>}
+      {status?.live?.memory?.warning&&<p className="context-note" role="alert">메모리 경고 · {gib(status.live.memory.rss_bytes)} 사용 중(경고선 {gib(status.live.memory.warn_bytes)}, 상한 {gib(status.live.memory.limit_bytes)}). 운영 차량 수나 생성 Worker 수를 줄이거나 집중 시간대 목표를 낮추세요.</p>}
       {status?.live?.mqtt&&<p className="note">MQTT · 접속 {status.live.mqtt.connected_clients??0} · 현재 연결 {status.live.mqtt.active_clients??0} · 발행 {status.live.mqtt.publish_attempts??0} · PUBACK {status.live.mqtt.puback_count??0} · 미확인 {status.live.mqtt.unconfirmed_messages??0}</p>}
       {live&&live.samples.length>0&&<details><summary>최근 전송 본문 표본 · 최대10건</summary><p className="note">본문 맨 앞의 vehicleId는 송신에 사용한 VIN입니다. 토픽: {live.samples[0].topic}</p><pre className="sample-json">{live.samples.map(s=>s.message).join("\n")}</pre></details>}
     </section>

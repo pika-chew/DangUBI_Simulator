@@ -5,6 +5,7 @@ import subprocess
 import threading
 import time
 import hashlib
+import os
 from collections import OrderedDict
 from pathlib import Path
 
@@ -14,7 +15,8 @@ class GenerationFailure(Exception):
 
 
 class GenerationSession:
-    def __init__(self, worker, job=None):
+    def __init__(self, worker, job=None, env=None):
+        """env: Worker 프로세스에 더할 환경변수(계획 캐시 예산·GOMEMLIMIT 등)."""
         self.worker_path=Path(worker).resolve()
         self.worker_signature=self._signature()
         self.worker_hash=hashlib.sha256(self.worker_path.read_bytes()).hexdigest()
@@ -28,7 +30,8 @@ class GenerationSession:
         self.closed=False
         self.close_acknowledged=False
         self.responses=queue.Queue(maxsize=2)
-        self.process=subprocess.Popen([str(worker)],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,encoding="utf-8",bufsize=1)
+        self.process=subprocess.Popen([str(worker)],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,encoding="utf-8",bufsize=1,
+                                    env={**os.environ,**env} if env else None)
         self.reader=threading.Thread(target=self._read,daemon=True)
         self.reader.start()
         try:

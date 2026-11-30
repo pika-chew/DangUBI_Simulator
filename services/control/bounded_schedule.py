@@ -43,7 +43,9 @@ class BoundedSchedule:
         # 같은 시각의 차량 수가 큐보다 많아도 뒤 시각의 페이지가 큐를 점유하지 않게 한다.
         self.frame=min(1048576,self.byte_cap//max(1,2*(workers+1))) if self.sequential else max(16384,min(1048576,self.byte_cap//max(1,count+2*workers+1)))
         self.batched=bool(self.sequential and data.get("generate_batch"))
-        self.limit=1 if self.sequential else max(1,min(100,self.count_cap//max(1,count+workers+1)-1))
+        # 순차 경로의 페이지 크기: 기본 1건, 상시 운영은 page_messages(차량 한 대의 다음 N건)를 한 번에 받는다.
+        # 받은 메시지는 차량 대기열에 두고 각 메시지 시각에 gate를 통과할 때 한 건씩 내보낸다.
+        self.limit=max(1,int(data.get("page_messages",1))) if self.sequential else max(1,min(100,self.count_cap//max(1,count+workers+1)-1))
         if self.frame<16384 or self.limit<1:raise GenerationFailure("대기열 예산이 차량·Worker 수에 비해 작습니다.")
         self.closed=False
         self.states={};self.busy={};self.inflight={};self.heads=[];self.ready=[[] for _ in pool.sessions]
@@ -176,7 +178,8 @@ class BoundedSchedule:
                 owner=s["owner"]
                 batch=[s];heapq.heappop(self.ready[owner])
                 if self.batched:
-                    slots=min(32,self.frame//16384,(self.count_cap-self.queued_count-self.consuming_count-reserve*2-self.inflight_pages()*2)//2)
+                    per=self.limit+1  # 페이지 하나가 예약하는 최대 건수(메시지 limit건+종료 Trip)
+                    slots=min(32,self.frame//16384,(self.count_cap-self.queued_count-self.consuming_count-(reserve+self.inflight_pages())*per)//per)
                     while len(batch)<slots:
                         other=self.peek(self.ready[owner],True)
                         if other is None or other["due"]!=s["due"]:break

@@ -176,3 +176,35 @@ def test_operation_vin_mode_defaults_to_vin(monkeypatch):
     monkeypatch.setenv("DANGUBI_OPERATION_VIN_MODE", "raw")
     with pytest.raises(RuntimeError):
         operation_vin_mode()
+
+
+def test_checkpoint_progress_uses_narrow_table_and_status_filter(tmp_path):
+    """확인 시각은 좁은 표에 운행 중일 때만 쓰고, 운행 시작·종료 때 지운다. 이전 칸 값은 대체로 읽는다."""
+    reg = make(tmp_path)
+    reg.register(3, SETTINGS)
+    for v in reg.session_vehicles():
+        reg.ensure_start_day(v["id"], "2026-12-01")
+    trip = {"key": "k1", "a": 1000, "b": 9000, "profile": "urban", "initial": {}}
+    reg.save_trip_start(1, trip)
+    reg.save_checkpoint(5000, {1: 3000, 2: 4000})  # 2번은 운행 중이 아니라 기록하지 않는다
+    with sqlite3.connect(reg.path) as con:
+        assert con.execute("SELECT id, confirmed_ts FROM vehicle_progress").fetchall() == [(1, 3000)]
+        assert con.execute("SELECT confirmed_ts FROM vehicle_state WHERE id=1").fetchone()[0] is None  # 운행 JSON 행은 다시 쓰지 않는다
+    by_id = {v["id"]: v for v in reg.session_vehicles()}
+    assert by_id[1]["confirmed_ts"] == 3000 and by_id[2]["confirmed_ts"] is None
+    reg.save_confirmed({1: 3500})
+    assert {v["id"]: v for v in reg.session_vehicles()}[1]["confirmed_ts"] == 3500
+    reg.save_trip_end(1, 9000, {"lat": 1})
+    with sqlite3.connect(reg.path) as con:
+        assert con.execute("SELECT COUNT(*) FROM vehicle_progress").fetchone()[0] == 0
+    # 이전 버전 기록(vehicle_state.confirmed_ts만 있음)은 그대로 읽는다.
+    reg.save_trip_start(2, {**trip, "key": "k2"})
+    with sqlite3.connect(reg.path) as con:
+        con.execute("UPDATE vehicle_state SET confirmed_ts=7000 WHERE id=2")
+    assert {v["id"]: v for v in reg.session_vehicles()}[2]["confirmed_ts"] == 7000
+    # 상태 필터: 운영 중 변경 확인은 필요한 상태만 읽는다.
+    reg.set_status([1, 2], "driving")
+    assert [v["id"] for v in reg.session_vehicles(("ready", "removing"))] == [3]  # 3번만 대기
+    assert [v["id"] for v in reg.session_vehicles(("driving",))] == [1, 2] and reg.session_vehicles(()) == []
+    reg.request_removal([2])  # 운행 중(trip 있음)이면 정리 중으로 남는다
+    assert [(v["id"], v["status"]) for v in reg.session_vehicles(("removing",))] == [(2, "removing")]
