@@ -400,6 +400,10 @@ def test_operations_api_guards_and_dry_run_cycle(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
     from services.control.test_app import control
     reg = registry(tmp_path)
+    _, row = first_trip(reg)
+    # 첫 운행 60초 전부터 시작한다. 처음 시작(첫 출발 시각부터)이면 첫 메시지가 stop보다 먼저 나갈 때
+    # 정상 중단이 진행 중 운행(2분)을 끝까지 보내 wait(20)을 넘긴다(기계 부하에 따른 간헐 실패).
+    reg.update_operation(last_stop="graceful", virtual_checkpoint_ms=row["start_ms"] - 60000)
     monkeypatch.setattr(control, "DB", tmp_path / "runs.sqlite3")
     monkeypatch.setattr(control, "CHECKPOINTS", control.CheckpointStore(tmp_path / "states.sqlite3"))
     monkeypatch.setattr(control, "WORKER", WORKER)
