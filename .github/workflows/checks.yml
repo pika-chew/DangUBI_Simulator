@@ -1,23 +1,104 @@
+
 name: Simulator checks
+
 on: [push, pull_request]
+
 jobs:
   verify:
     runs-on: ubuntu-latest
+
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
           python-version: '3.14'
+
       - uses: actions/setup-go@v5
         with:
           go-version: '1.26'
+
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
           cache: npm
           cache-dependency-path: apps/web/package-lock.json
+
       - run: python scripts/repository_scope.py
       - run: python scripts/dev.py prepare
       - run: python scripts/dev.py test
       - run: node --test scripts/*.test.mjs
       - run: python -m unittest scripts.test_container scripts.test_dev
+
+  build-image:
+    needs: verify
+
+    if: |
+      github.event_name == 'push' &&
+      (github.ref == 'refs/heads/main' ||
+       github.ref == 'refs/heads/ci/oci-arm64')
+
+    runs-on: ubuntu-24.04-arm
+
+    timeout-minutes: 30
+
+    permissions:
+      contents: read
+      packages: write
+
+    env:
+      IMAGE_NAME: ghcr.io/pika-chew/dangubi-simulator
+
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check runner environment
+        run: |
+          uname -m
+          docker version
+
+      - name: Build Docker image
+        run: |
+          docker build \
+            --platform linux/arm64 \
+            --build-arg REVISION="${GITHUB_SHA}" \
+            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            --tag "${IMAGE_NAME}:git-${GITHUB_SHA}" \
+            .
+
+      - name: Verify image architecture
+        run: |
+          IMAGE="${IMAGE_NAME}:git-${GITHUB_SHA}"
+
+          docker image inspect "$IMAGE" \
+            --format 'OS={{.Os}} Architecture={{.Architecture}}'
+
+          test "$(docker image inspect "$IMAGE" \
+            --format '{{.Architecture}}')" = "arm64"
+
+      - name: Run container smoke test
+        run: |
+          python3 scripts/smoke_container.py \
+            --image "${IMAGE_NAME}:git-${GITHUB_SHA}"
+
+      - name: Login to GHCR
+        if: github.ref == 'refs/heads/main'
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" | \
+            docker login ghcr.io \
+              --username "$GITHUB_ACTOR" \
+              --password-stdin
+
+      - name: Push Docker image
+        if: github.ref == 'refs/heads/main'
+        run: |
+          docker push "${IMAGE_NAME}:git-${GITHUB_SHA}"
+
+      - name: Logout from GHCR
+        if: always() && github.ref == 'refs/heads/main'
+        run: docker logout ghcr.io
