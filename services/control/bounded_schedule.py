@@ -47,6 +47,11 @@ class BoundedSchedule:
         # 받은 메시지는 차량 대기열에 두고 각 메시지 시각에 gate를 통과할 때 한 건씩 내보낸다.
         self.limit=max(1,int(data.get("page_messages",1))) if self.sequential else max(1,min(100,self.count_cap//max(1,count+workers+1)-1))
         if self.frame<16384 or self.limit<1:raise GenerationFailure("대기열 예산이 차량·Worker 수에 비해 작습니다.")
+        # 실시간 선요청 시간: 다음 메시지 시각보다 이만큼 먼저 Worker에 요청한다(기본 2초).
+        # 이어지는 운행은 대기열이 빈 직후(다음 메시지 2초 전 이내)에 요청하므로 사실상 새 운행 첫 페이지에만 영향이 있다.
+        self.lead=max(0,int(data.get("prefetch_ms",2000)))
+        # 새 운행 첫 페이지를 받은 뒤 호출: [(차량, trip_key)]. 상시 운영은 운행 시작 기록을 묶어 남긴다.
+        self.on_first_pages=data.get("on_first_pages")
         self.closed=False
         self.states={};self.busy={};self.inflight={};self.heads=[];self.ready=[[] for _ in pool.sessions]
         self.owner_counts=[0 for _ in pool.sessions]
@@ -161,15 +166,17 @@ class BoundedSchedule:
                 if f is None or not f.done():continue
                 out=f.result();self.pool.release(f);del self.busy[owner];del self.inflight[owner]
                 outputs=out if isinstance(s,list) else [out]
+                firsts=[(x["vehicle"],x["trip"]["trip_key"]) for x in states if x["offset"]==0 and x["trip"] is not None and not x.get("retired")]
                 for state,value in zip(states,outputs):
                     state["future"]=None
                     self.accept(state,value)
                 self.account()
+                if firsts and self.on_first_pages:self.on_first_pages([(v,k) for v,k in firsts if not self.states[v].get("retired")])
                 del out,outputs,f
             head=self.peek(self.heads)
             candidates=sorted((s for owner,heap in enumerate(self.ready) if owner not in self.busy and (s:=self.peek(heap,True)) is not None),key=lambda s:(s["due"],s["vehicle"]))
             for s in candidates:
-                if self.data["realtime"] and self.due_offset(s["due"])>self.result.get("simulation_time_ms",0)+2000:continue
+                if self.data["realtime"] and self.due_offset(s["due"])>self.result.get("simulation_time_ms",0)+self.lead:continue
                 # 최악 응답의 원문과 디코딩 객체를 위한 바이트 credit을 먼저 예약한다.
                 # 가장 이른 미준비 차량을 위한 응답 공간을 남겨 순서 대기 교착을 막는다.
                 reserve=0 if s is head else 1
@@ -196,7 +203,7 @@ class BoundedSchedule:
                     now=self.result.get("simulation_time_ms",0)
                     if self.busy:wake=min(wake,now+50)
                     for s in candidates:
-                        preparation=self.due_offset(s["due"])-2000
+                        preparation=self.due_offset(s["due"])-self.lead
                         if not s["queue"] and s["future"] is None and now<preparation<due:wake=min(wake,preparation)
                 if not self.gate(wake):return
                 if wake<due:continue
@@ -221,7 +228,7 @@ class BoundedSchedule:
                 del message
             elif not self.busy:
                 if self.data["realtime"]:
-                    if not self.gate(max(0,self.due_offset(s["due"])-2000)):return
+                    if not self.gate(max(0,self.due_offset(s["due"])-self.lead)):return
                 else:raise GenerationFailure("생성 대기열이 진행되지 않습니다.")
             else:
                 if any(time.monotonic()-started>30 for started in self.busy.values()):raise GenerationFailure("생성 Worker 작업 제한시간을 초과했습니다.")

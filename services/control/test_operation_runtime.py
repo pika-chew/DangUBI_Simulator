@@ -624,3 +624,35 @@ def test_operation_client_group_separates_servers(monkeypatch):
         monkeypatch.setenv("DANGUBI_OPERATION_CLIENT_GROUP", bad)
         with pytest.raises(RuntimeError):
             client_id(0)
+
+
+@pytest.mark.skipif(not WORKER.is_file(), reason="Worker 필요")
+def test_trip_start_is_recorded_with_first_page_and_discarded_if_never_sent(tmp_path):
+    """A+C: 출발 10초 전 첫 페이지를 받을 때 운행 시작을 묶어 기록하고(첫 메시지 때 한 건씩 기록하지 않음),
+    메시지를 보내기 전에 정상 중단하면 그 기록과 이력을 지운다."""
+    reg = registry(tmp_path)
+    _, row = first_trip(reg)
+    singles = []
+    original = reg.save_trip_start
+    reg.save_trip_start = lambda *a, **k: (singles.append(a), original(*a, **k))[1]
+
+    def history():
+        with sqlite3.connect(reg.path) as con:
+            return con.execute("SELECT trip_key, status FROM trip_history").fetchall()
+    reg.update_operation(last_stop="graceful", virtual_checkpoint_ms=row["start_ms"] - 8000, settings=SETTINGS.model_dump())
+    ops = controller(reg, clock=time.time)
+    ops.start(SETTINGS)
+    assert wait_for(lambda: state(reg)[0] is not None, 6)      # 출발 전: 첫 페이지와 함께 기록
+    assert json.loads(state(reg)[0])["key"] == row["trip_key"] and history() == [(row["trip_key"], "sending")]
+    assert ops.live["result"]["processed_messages"] == 0
+    ops.stop()
+    assert ops.wait(20)
+    assert ops.live["result"]["processed_messages"] == 0
+    assert state(reg)[0] is None and history() == []            # 보내지 않은 운행은 기록·이력에서 제외
+    ops.start(SETTINGS)                                         # 출발 전 지점에서 다시 시작해 실제로 보낸다
+    try:
+        assert wait_for(lambda: ops.live.get("result", {}).get("processed_messages", 0) >= 1, 15)
+        assert history() == [(row["trip_key"], "sending")] and singles == []
+    finally:
+        ops.stop(force=True)
+        ops.wait(20)

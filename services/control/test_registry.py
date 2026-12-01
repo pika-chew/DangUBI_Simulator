@@ -1,3 +1,4 @@
+import json
 import random
 import sqlite3
 
@@ -208,3 +209,33 @@ def test_checkpoint_progress_uses_narrow_table_and_status_filter(tmp_path):
     assert [v["id"] for v in reg.session_vehicles(("driving",))] == [1, 2] and reg.session_vehicles(()) == []
     reg.request_removal([2])  # 운행 중(trip 있음)이면 정리 중으로 남는다
     assert [(v["id"], v["status"]) for v in reg.session_vehicles(("removing",))] == [(2, "removing")]
+
+
+def test_batched_trip_starts_match_single_and_discard_only_unsent(tmp_path):
+    """운행 시작 기록을 묶어 남겨도 한 건씩 남긴 것과 같고, 보내지 않고 버린 운행만 기록에서 지운다."""
+    def trip(key):
+        return {"key": key, "a": 1000, "b": 9000, "profile": "urban", "initial": {"lat": 1}, "settings": {"transport": "dry_run"}}
+
+    def dump(reg):
+        with sqlite3.connect(reg.path) as con:
+            return (con.execute("SELECT id, trip, confirmed_ts FROM vehicle_state ORDER BY id").fetchall(),
+                    con.execute("SELECT vehicle_id, trip_key, status, session FROM trip_history ORDER BY vehicle_id").fetchall())
+    one, many = make(tmp_path / "one"), make(tmp_path / "many")
+    for reg in (one, many):
+        reg.register(3, SETTINGS)
+        for v in reg.session_vehicles():
+            reg.ensure_start_day(v["id"], "2026-12-01")
+    for v in (1, 2, 3):
+        one.save_trip_start(v, trip(f"k{v}"), session="s")
+    many.save_trip_starts([(v, trip(f"k{v}")) for v in (1, 2, 3)], session="s")
+    rows_one, hist_one = dump(one)
+    rows_many, hist_many = dump(many)
+    assert [r[1:] for r in rows_one] == [r[1:] for r in rows_many] and hist_one == hist_many and len(hist_many) == 3
+    many.save_confirmed({3: 2000})                       # 3번은 메시지가 확인됐다(보낸 운행)
+    many.discard_trip_starts([(1, "k1"), (2, "other"), (3, "k3")])
+    rows, hist = dump(many)
+    assert rows[0][1] is None                            # 1번: 보내지 않은 운행 기록 삭제
+    assert json.loads(rows[1][1])["key"] == "k2"         # 2번: 다른 운행 키는 건드리지 않음
+    assert [h[1] for h in hist] == ["k2", "k3"]          # 이력: 1번만 삭제
+    assert json.loads(rows[2][1])["key"] == "k3"         # 3번: 확인된 메시지가 있으면 지우지 않음(안전장치)
+    assert {v["id"]: v["confirmed_ts"] for v in many.session_vehicles()}[3] == 2000

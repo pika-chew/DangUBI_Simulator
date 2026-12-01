@@ -35,6 +35,9 @@ CHECKPOINT_SECONDS = 5
 # 1-A: 생성 Worker에 한 번 요청할 때 차량 한 대의 다음 메시지를 몇 건 받을지(2초 주기면 30초분).
 # 송신 시각은 바뀌지 않는다. 받은 메시지는 차량 대기열에서 각 메시지 시각까지 기다린다.
 OPERATION_PAGE_MESSAGES = 15
+# 새 운행 첫 페이지를 송신 몇 ms 전에 요청할지(시험 실행 기본 2초). 정각 출발 수백 대의 계획 계산이 송신 시각 전에 끝나게 한다.
+# 받은 첫 페이지 묶음의 운행 시작 기록도 이때 한 번에 남긴다(on_first_pages). 2026-11-30 승인(A+C).
+OPERATION_FIRST_PAGE_LEAD_MS = 10000
 QUEUE_MESSAGE_BYTES = 1024     # 대기열 바이트 예산용 메시지 1건 상한 가정(실측 평균 전송 크기 252바이트)
 INITIAL_STATE = dict(lat=37.5, lon=127.0, odometer_m=500000, coolant_c=20., heading_rad=0.)
 
@@ -119,6 +122,10 @@ class OperationGenerator:
         with self.lock:
             self.rows[(row["vehicle_id"], row["trip_key"])] = row
             self.by_tid[(row["vehicle_id"], row["tid"])] = row
+
+    def row(self, vehicle, key):
+        with self.lock:
+            return self.rows.get((vehicle, key))
 
     def row_for_tid(self, vehicle, tid):
         with self.lock:
@@ -501,9 +508,45 @@ class OperationController:
             registry.set_status([vs["info"]["id"]], "removed", only_from=("removing", "driving"))
             registry.add_event("removed", {"vehicle_id": vs["info"]["id"]})
 
-        def retire_now(vehicle):
-            """미시작 운행을 버려도 전송 확인 중인 종료 Trip은 보존한다."""
+        def retire_now(vehicle, discards=None):
+            """미시작 운행을 버려도 전송 확인 중인 종료 Trip은 보존한다.
+            첫 페이지를 받을 때 미리 남긴 운행 시작 기록은, 메시지를 하나도 보내지 않았으면 지운다.
+            discards: 목록을 주면 지울 기록을 모아 호출한 쪽이 한 번에 지운다."""
             bounded.retire(vehicle)
+            vs = vstates[vehicle]
+            key = vs.get("prerecorded")
+            if key and vs["active_key"] is None:
+                vs["prerecorded"] = None
+                item = (vs["info"]["id"], key)
+                if discards is None:
+                    registry.discard_trip_starts([item])
+                else:
+                    discards.append(item)
+
+        def trip_record(vehicle, row):
+            """비정상 종료 뒤 같은 운행을 다시 만들 근거(registry.save_trip_start 입력)."""
+            return {"key": row["trip_key"], "a": row["start_ms"], "b": row["end_ms"],
+                    "profile": row["road_profile"], "initial": generator.cursors[vehicle]["initial"], "worker_hash": worker_hash,
+                    "alias": vstates[vehicle]["alias"], "destination": destination, "settings": settings_snapshot}
+
+        def prerecord(pairs):
+            """A: 새 운행 첫 페이지 묶음을 받았을 때 그 운행들의 시작 기록을 커밋 1번으로 남긴다(첫 메시지 전 기록 유지).
+            앞 운행이 아직 진행·확인 중이거나 정리 중인 차량은 건너뛰고, 그 차량은 첫 메시지 때 한 건씩 기록한다(이전 방식)."""
+            items = []
+            for vehicle, key in pairs:
+                vs = vstates.get(vehicle)
+                if (vs is None or vs["active_key"] is not None or vs["pending_end"] is not None or vs["final"]
+                        or vs["removing"] or vs.get("prerecorded") or generator.cursors[vehicle]["key"] != key):
+                    continue
+                row = generator.row(vehicle, key)
+                if row is None or row.get("recovered"):
+                    continue
+                items.append((vehicle, trip_record(vehicle, row)))
+            if not items:
+                return
+            registry.save_trip_starts([(vstates[v]["info"]["id"], trip) for v, trip in items], session=session_id)
+            for vehicle, trip in items:
+                vstates[vehicle]["prerecorded"] = trip["key"]
 
         def begin_graceful(reason):
             if live["stopping"]:
@@ -513,10 +556,12 @@ class OperationController:
             live["state"] = "stopping"
             registry.update_operation(state="stopping", stop_reason=reason)
             registry.add_event("stopping", {"reason": reason})
+            discards = []
             for vehicle, vs in vstates.items():
                 vs["final"] = True
                 if vs["active_key"] is None:
-                    retire_now(vehicle)
+                    retire_now(vehicle, discards)
+            registry.discard_trip_starts(discards)
             restart["flag"] = True
 
         def poll_registry():
@@ -656,19 +701,19 @@ class OperationController:
                 raise GenerationFailure("운행 번호를 확인하지 못했습니다.")
             ty = message["ty"]
             if vs["active_key"] != row["trip_key"]:
-                # 차량별로 이전 Trip ACK가 끝나기 전에 새 운행 복구 정보를 덮어쓰지 않는다.
-                while vs["pending_end"] is not None:
-                    if not hard_gate():
+                if vs.get("prerecorded") != row["trip_key"]:
+                    # 첫 페이지 때 묶어 기록하지 못한 운행만 여기서 한 건씩 기록한다.
+                    # 차량별로 이전 Trip ACK가 끝나기 전에 새 운행 복구 정보를 덮어쓰지 않는다.
+                    while vs["pending_end"] is not None:
+                        if not hard_gate():
+                            return
+                        time.sleep(.01)
+                    if vs["final"] or vs["removing"]:
                         return
-                    time.sleep(.01)
-                if vs["final"] or vs["removing"]:
-                    return
-                initial = generator.cursors[vehicle]["initial"]
-                registry.save_trip_start(vs["info"]["id"], {
-                    "key": row["trip_key"], "a": row["start_ms"], "b": row["end_ms"],
-                    "profile": row["road_profile"], "initial": initial, "worker_hash": worker_hash,
-                    "alias": vs["alias"], "destination": destination, "settings": settings_snapshot,
-                }, session=session_id)
+                    if vs.get("prerecorded"):  # 다른 운행 키로 남은 기록(정상 경로에서는 생기지 않음)
+                        registry.discard_trip_starts([(vs["info"]["id"], vs["prerecorded"])])
+                    registry.save_trip_start(vs["info"]["id"], trip_record(vehicle, row), session=session_id)
+                vs["prerecorded"] = None
                 vs["active_key"] = row["trip_key"]
             if ty == 3:
                 vs["active_key"] = None
@@ -708,6 +753,7 @@ class OperationController:
                     "generate": generator.generate, "generate_batch": generator.generate_many,
                     "due_offset": lambda ts: ts - anchor, "measurement_start_ms": anchor,
                     "page_messages": OPERATION_PAGE_MESSAGES,
+                    "prefetch_ms": OPERATION_FIRST_PAGE_LEAD_MS, "on_first_pages": prerecord,
                     **operation_queue_budget(max(vehicle_limit, len(vstates)), settings.generation_workers)}
             generation = GenerationPool(self.worker, job, _Manager(), settings.generation_workers)
             if mqtt_mode:

@@ -143,3 +143,40 @@ def test_operations_page_bundle_releases_each_message_at_its_time_and_retire_dis
     assert len(rows)==5*(count+1)+1
     assert all(limit==15 for _,limit in pages)
     assert len([1 for v,_ in pages if v=="v000000"])==4         # 40건: 15+15+10, 종료 Trip 1회(1건씩이면 41회)
+
+
+@pytest.mark.parametrize("lead",[None,10000])
+def test_first_page_lead_and_batched_first_page_callback(lead):
+    """C: 새 운행 첫 페이지는 송신 lead ms 전(기본 2초)에 요청한다. A: 같은 시각에 출발하는 차량들의 첫 페이지는
+    한 묶음으로 받아 on_first_pages를 한 번 부르고, 이는 각 차량의 첫 메시지보다 먼저다."""
+    job=SimpleNamespace(stop_requested=False,pause_requested=False)
+    pool=FakePool(1,job)
+    starts={"v000000":20000,"v000001":20000,"v000002":50000}
+    clock={"now":0};result={"simulation_time_ms":0};requests=[];events=[]
+    def gate(due=None):
+        if due is not None and due>clock["now"]:clock["now"]=due
+        result["simulation_time_ms"]=clock["now"];return True
+    def trips(v):yield dict(trip_key=v+"-t",start_ms=starts[v],end_ms=starts[v]+10000,observed_start_ms=starts[v],observed_end_ms=starts[v]+10000)
+    def generate(v,key,offset,session=None,limit=1):
+        requests.append((v,offset,clock["now"]));base=starts[v]
+        messages=[dict(ty=4,ts=base+i*2000,pld={}) for i in range(offset,min(5,offset+limit))]
+        return dict(status="generated_local_only",messages=messages,has_more=offset+len(messages)<5,trip=dict(ty=3,ts=base+10000,pld={}),synthetic_trip=False)
+    def batch(reqs,session):return [generate(v,k,o,limit=l) for v,k,o,l in reqs]
+    data=dict(execution_profile="operations",page_messages=15,assignments=[dict(vehicle_id=v) for v in starts],
+        trip_provider=trips,generate=generate,generate_batch=batch,config=dict(interval_ms=2000),measurement_start_ms=0,realtime=True,
+        on_first_pages=lambda pairs:events.append(("first",clock["now"],sorted(pairs))),generation_queue_messages=200,generation_queue_bytes=4194304)
+    if lead is not None:data["prefetch_ms"]=lead
+    queue=BoundedSchedule(data,pool,gate,result)
+    try:
+        for ts,v,message,_ in queue:events.append(("send",clock["now"],v,ts))
+    finally:queue.close();pool.close()
+    expected=2000 if lead is None else lead
+    firsts={v:t for v,o,t in requests if o==0}
+    assert firsts=={v:max(0,starts[v]-expected) for v in starts}   # 첫 페이지 요청 시각 = 출발 - lead
+    calls=[e for e in events if e[0]=="first"]
+    assert [c[2] for c in calls]==[[("v000000","v000000-t"),("v000001","v000001-t")],[("v000002","v000002-t")]]
+    for v in starts:                                                # 기록 호출이 그 차량의 첫 송신보다 먼저
+        first_call=next(i for i,e in enumerate(events) if e[0]=="first" and any(p[0]==v for p in e[2]))
+        first_send=next(i for i,e in enumerate(events) if e[0]=="send" and e[2]==v)
+        assert first_call<first_send
+    assert all(e[1]>=e[3] for e in events if e[0]=="send")         # 시각 전 송신 없음

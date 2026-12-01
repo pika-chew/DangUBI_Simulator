@@ -362,11 +362,35 @@ class Registry:
     def save_trip_start(self, vehicle, trip: dict, session: str | None = None):
         """첫 메시지를 보내기 전에 기록한다. 비정상 종료 후 같은 운행을 다시 만들 근거이며,
         같은 트랜잭션에 운행 이력(조회 재생성 근거) 한 행을 남긴다. 메시지 원문은 저장하지 않는다."""
+        self.save_trip_starts([(vehicle, trip)], session)
+
+    def save_trip_starts(self, items, session: str | None = None):
+        """여러 차량의 운행 시작 기록을 한 트랜잭션(커밋 1번)으로 남긴다. items: [(차량 id, trip)].
+        한 건씩 save_trip_start를 부른 것과 남는 기록은 같고 디스크 저장 대기만 1번이다.
+        상시 운영은 같은 시각에 출발하는 차량들의 첫 페이지를 받을 때 이것으로 묶어 기록한다."""
+        if not items:
+            return
         stamp = now()
         with self.connect() as con:
-            con.execute("UPDATE vehicle_state SET trip=?, confirmed_ts=NULL, updated_at=? WHERE id=?", (json.dumps(trip), stamp, vehicle))
-            con.execute("DELETE FROM vehicle_progress WHERE id=?", (vehicle,))
-            self._insert_history(con, vehicle, trip, "sending", session, stamp)
+            for vehicle, trip in items:
+                con.execute("UPDATE vehicle_state SET trip=?, confirmed_ts=NULL, updated_at=? WHERE id=?", (json.dumps(trip), stamp, vehicle))
+                con.execute("DELETE FROM vehicle_progress WHERE id=?", (vehicle,))
+                self._insert_history(con, vehicle, trip, "sending", session, stamp)
+
+    def discard_trip_starts(self, items):
+        """미리 기록했지만 메시지를 하나도 보내지 않고 버린 운행의 기록을 지운다(제외·정상 중단).
+        items: [(차량 id, trip_key)]. 같은 운행 키일 때만 지우므로 그 사이 다른 운행 기록은 건드리지 않는다.
+        보내지 않은 운행은 복구 대상도 운행 이력도 아니다."""
+        if not items:
+            return
+        with self.connect() as con:
+            for vehicle, key in items:
+                # 확인된 메시지가 있는 운행(확인 시각 기록 있음)은 보낸 운행이므로 지우지 않는다(이중 안전장치).
+                cur = con.execute("""UPDATE vehicle_state SET trip=NULL, confirmed_ts=NULL, updated_at=?
+                    WHERE id=? AND json_extract(trip, '$.key')=? AND confirmed_ts IS NULL
+                    AND NOT EXISTS (SELECT 1 FROM vehicle_progress p WHERE p.id=vehicle_state.id)""", (now(), vehicle, key))
+                if cur.rowcount:
+                    con.execute("DELETE FROM trip_history WHERE vehicle_id=? AND trip_key=? AND status='sending'", (vehicle, key))
 
     @staticmethod
     def _settings_id(con, settings: dict, worker_hash, destination) -> int:
