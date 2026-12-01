@@ -656,3 +656,25 @@ def test_trip_start_is_recorded_with_first_page_and_discarded_if_never_sent(tmp_
     finally:
         ops.stop(force=True)
         ops.wait(20)
+
+
+@pytest.mark.skipif(not WORKER.is_file(), reason="Worker 필요")
+def test_trip_ends_at_same_time_are_recorded_in_one_batch(tmp_path):
+    """같은 시각에 끝나는 운행들의 종료 기록은 확인될 때마다 한 건씩이 아니라 모아서 커밋 1번으로 남긴다."""
+    reg = registry(tmp_path, count=3)
+    _, row = first_trip(reg)
+    for v in (1, 2, 3):  # 세 차량 모두 같은 시각에 끝나는 운행을 진행 중이던 상태
+        arm_recovery(reg, {**row, **trip_row(vehicle_key(v), row["start_ms"], row["end_ms"], row["road_profile"], 1000)},
+                     remaining_ms=8000)  # 종료가 첫 진행 위치 저장(5초)과 겹치지 않게 8초 뒤
+    singles, batches = [], []
+    original = reg.save_trip_ends
+    reg.save_trip_end = lambda *a, **k: singles.append(a)
+    reg.save_trip_ends = lambda items: (batches.append(len(items)), original(items))[1]
+    ops = controller(reg, clock=lambda: (row["end_ms"] - 8000) / 1000)
+    ops.start(SETTINGS)
+    assert wait_for(lambda: all(state(reg, v)[0] is None for v in (1, 2, 3)))
+    ops.stop()
+    assert ops.wait(20)
+    assert singles == [] and batches == [3]
+    assert all(state(reg, v)[1:] == (None, row["end_ms"]) for v in (1, 2, 3))
+    assert ops.live["result"]["trip_count"] == 3 and reg.operation()["last_stop"] == "graceful"

@@ -239,3 +239,18 @@ def test_batched_trip_starts_match_single_and_discard_only_unsent(tmp_path):
     assert [h[1] for h in hist] == ["k2", "k3"]          # 이력: 1번만 삭제
     assert json.loads(rows[2][1])["key"] == "k3"         # 3번: 확인된 메시지가 있으면 지우지 않음(안전장치)
     assert {v["id"]: v["confirmed_ts"] for v in many.session_vehicles()}[3] == 2000
+    # 종료 기록도 묶어 남긴 결과가 한 건씩 남긴 것과 같다.
+    one.save_confirmed({3: 2000})
+    for v in (1, 2, 3):
+        one.save_trip_end(v, 9000 + v, {"lat": v})
+    many.save_trip_ends([(v, 9000 + v, {"lat": v}) for v in (1, 2, 3)])
+
+    def ends(reg):
+        with sqlite3.connect(reg.path) as con:
+            return (con.execute("SELECT id, trip, confirmed_ts, last_end_ms, final FROM vehicle_state ORDER BY id").fetchall(),
+                    con.execute("SELECT COUNT(*) FROM vehicle_progress").fetchone()[0],
+                    con.execute("SELECT vehicle_id, trip_key, status, confirmed_ts FROM trip_history ORDER BY vehicle_id").fetchall())
+    rows, progress, hist = ends(many)
+    assert [r[1:] for r in rows] == [(None, None, 9000 + v, json.dumps({"lat": v})) for v in (1, 2, 3)] and progress == 0
+    assert hist == [(2, "k2", "completed", 9002), (3, "k3", "completed", 9003)]
+    assert ends(one)[0] == rows and ends(one)[1] == 0

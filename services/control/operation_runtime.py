@@ -476,8 +476,20 @@ class OperationController:
             result["confirmed_messages"] += 1
             progress[vs["info"]["id"]] = ts
             if ty == 3:
-                end, final = vs["pending_end"]
-                registry.save_trip_end(vs["info"]["id"], end, final)
+                # 종료 기록은 모아 두었다가 진행 위치 저장(5초 주기) 때 커밋 1번으로 남긴다(flush_ends).
+                # 기록 전까지 pending_end를 유지해 같은 차량의 다음 운행 시작 기록이 앞서지 않게 한다.
+                ended[vehicle] = vs["pending_end"]
+
+        def flush_ends():
+            """확인된 종료 Trip들의 운행 종료를 한 번에 기록한다. 기록 전 비정상 종료되면 그 운행은 다음 시작 때
+            마지막 확인 지점부터 다시 보내므로 종료 Trip도 중복 가능 구간에 들어간다(진행 위치 저장 주기와 같은 범위)."""
+            if not ended:
+                return
+            items = list(ended.items())
+            registry.save_trip_ends([(vstates[v]["info"]["id"], end, final) for v, (end, final) in items])
+            ended.clear()
+            for vehicle, _ in items:
+                vs = vstates[vehicle]
                 vs["pending_end"] = None
                 progress.pop(vs["info"]["id"], None)
                 if vs["removing"] and vs["active_key"] is None:
@@ -494,6 +506,7 @@ class OperationController:
         message_ty = {}
         deferred_recovery = []      # 시작 단계 복구 기록. 생성 준비 뒤 첫 메시지 전에 확정하고 이후에는 None(즉시 기록).
         removals = []               # PUBACK 처리 중에는 대기열을 바꾸지 않고 gate에서 정리한다.
+        ended = {}                  # 종료 Trip이 확인됐지만 아직 기록하지 않은 차량: {차량: (마지막 종료 ms, 최종 상태)}
 
         def finish_removal(vehicle):
             vs = vstates[vehicle]
@@ -532,6 +545,8 @@ class OperationController:
         def prerecord(pairs):
             """A: 새 운행 첫 페이지 묶음을 받았을 때 그 운행들의 시작 기록을 커밋 1번으로 남긴다(첫 메시지 전 기록 유지).
             앞 운행이 아직 진행·확인 중이거나 정리 중인 차량은 건너뛰고, 그 차량은 첫 메시지 때 한 건씩 기록한다(이전 방식)."""
+            if any(vehicle in ended for vehicle, _ in pairs):
+                flush_ends()  # 앞 운행 종료 확인을 먼저 기록해야 새 운행 시작을 기록할 수 있다
             items = []
             for vehicle, key in pairs:
                 vs = vstates.get(vehicle)
@@ -615,6 +630,7 @@ class OperationController:
             # 생성이 밀렸다면 아직 시작하지 않은 운행을 건너뛰지 않는 위치에 보관한다.
             head = bounded.peek(bounded.heads) if bounded else None
             queued_due = head["due"] if head else current
+            flush_ends()  # 종료 기록이 먼저: 끝난 운행의 확인 시각을 다음 운행 진행 위치로 쓰지 않는다
             registry.save_checkpoint(max(anchor, min(current, queued_due)), progress, state)
             progress.clear()
             live["virtual_now_ms"] = current
@@ -705,6 +721,9 @@ class OperationController:
                     # 첫 페이지 때 묶어 기록하지 못한 운행만 여기서 한 건씩 기록한다.
                     # 차량별로 이전 Trip ACK가 끝나기 전에 새 운행 복구 정보를 덮어쓰지 않는다.
                     while vs["pending_end"] is not None:
+                        if vehicle in ended:
+                            flush_ends()  # 확인됐지만 아직 기록하지 않은 종료를 먼저 기록한다
+                            continue
                         if not hard_gate():
                             return
                         time.sleep(.01)
@@ -785,6 +804,8 @@ class OperationController:
                     continue
                 if bounded.peek(bounded.heads) is None:
                     time.sleep(.2)
+            if not job.stop_requested:
+                flush_ends()  # 정리 중 차량의 종료 확인을 반영해 아래에서 제외까지 마친다
             while removals and not job.stop_requested:
                 finish_removal(removals.pop(0))
             if publisher and not job.stop_requested:

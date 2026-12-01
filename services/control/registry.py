@@ -479,17 +479,25 @@ class Registry:
                         (virtual_ms, state, stamp))
 
     def save_trip_end(self, vehicle, last_end_ms, final: dict):
-        """종료 Trip 확인(MQTT는 PUBACK, 송신 없는 생성은 생성 완료) 때 호출한다."""
+        """종료 Trip 확인(MQTT는 PUBACK, 송신 없는 생성은 생성 완료) 뒤 기록한다."""
+        self.save_trip_ends([(vehicle, last_end_ms, final)])
+
+    def save_trip_ends(self, items):
+        """여러 차량의 운행 종료 기록을 한 트랜잭션(커밋 1번)으로 남긴다. items: [(차량 id, 마지막 종료 ms, 최종 상태)].
+        한 건씩 save_trip_end를 부른 것과 남는 기록은 같다. 상시 운영은 종료 Trip 확인을 모아 진행 위치 저장 때 함께 기록한다."""
+        if not items:
+            return
         stamp = now()
         with self.connect() as con:
-            row = con.execute("SELECT trip FROM vehicle_state WHERE id=?", (vehicle,)).fetchone()
-            key = json.loads(row["trip"])["key"] if row and row["trip"] else None
-            con.execute("UPDATE vehicle_state SET trip=NULL, confirmed_ts=NULL, last_end_ms=?, final=?, updated_at=? WHERE id=?",
-                        (last_end_ms, json.dumps(final), stamp, vehicle))
-            con.execute("DELETE FROM vehicle_progress WHERE id=?", (vehicle,))
-            if key:
-                con.execute("UPDATE trip_history SET status='completed', confirmed_ts=?, finished_at=? WHERE vehicle_id=? AND trip_key=?",
-                            (last_end_ms, stamp, vehicle, key))
+            for vehicle, last_end_ms, final in items:
+                row = con.execute("SELECT trip FROM vehicle_state WHERE id=?", (vehicle,)).fetchone()
+                key = json.loads(row["trip"])["key"] if row and row["trip"] else None
+                con.execute("UPDATE vehicle_state SET trip=NULL, confirmed_ts=NULL, last_end_ms=?, final=?, updated_at=? WHERE id=?",
+                            (last_end_ms, json.dumps(final), stamp, vehicle))
+                con.execute("DELETE FROM vehicle_progress WHERE id=?", (vehicle,))
+                if key:
+                    con.execute("UPDATE trip_history SET status='completed', confirmed_ts=?, finished_at=? WHERE vehicle_id=? AND trip_key=?",
+                                (last_end_ms, stamp, vehicle, key))
 
     def request_removal(self, ids: list[int]) -> dict:
         """운행 중인 차량은 운행을 마친 뒤 정리하도록 '정리 중'으로, 그 외는 즉시 '제외'로 바꾼다."""
