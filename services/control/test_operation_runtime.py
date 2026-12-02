@@ -317,11 +317,16 @@ def fixture_profile(tmp_path, request):
 
 
 @pytest.mark.skipif(not WORKER.is_file(), reason="Worker 필요")
-@pytest.mark.parametrize("synthetic_raw", [False, True])
-def test_mqtt_uses_fixed_operation_topic_client_and_identity(tmp_path, fixture_profile, synthetic_raw):
+@pytest.mark.parametrize("identity_mode", ["legacy", "raw", "vault"])
+def test_mqtt_uses_fixed_operation_topic_client_and_identity(tmp_path, fixture_profile, identity_mode):
+    from services.control.test_vault import MockVault
+    from services.control.vault_identity import topic_vehicle_id, vehicle_id_value
     reg = registry(tmp_path)
-    if synthetic_raw:
+    if identity_mode == "raw":
         reg = Registry(reg.path, reg.provider, synthetic_raw_vin=True)
+    elif identity_mode == "vault":
+        reg = Registry(reg.path, MockVault(), vault_only=True)
+        assert reg.issue_pseudonyms()["issued"] == 1
     info = reg.session_vehicles()[0]
     alias = info["wire_identity"]
     _, row = first_trip(reg)
@@ -342,12 +347,12 @@ def test_mqtt_uses_fixed_operation_topic_client_and_identity(tmp_path, fixture_p
     assert report["received"] == 4  # 남은 Microtrip 3건 + Trip 1건
     assert ops.live["result"]["confirmed_messages"] == 4
     assert [message["ty"] for message in report["messages"]] == [4, 4, 4, 3]
-    assert set(report["topics"]) == {f"{profile['topic_prefix']}/ops-main/{alias}/obd"}
+    assert set(report["topics"]) == {f"{profile['topic_prefix']}/ops-main/{topic_vehicle_id(alias)}/obd"}
     assert set(report["client_ids"]) == {"sim-ops-main-c001"}
-    assert all(m["vehicleId"] == alias for m in report["messages"])
+    assert all(m["vehicleId"] == vehicle_id_value(alias) for m in report["messages"])
     with sqlite3.connect(reg.path) as con:
         raw = con.execute("SELECT vin FROM vehicles").fetchone()[0]
-    if synthetic_raw:
+    if identity_mode == "raw":
         assert alias == raw and alias != info["pseudonym"]
     else:
         assert raw not in json.dumps(report)
@@ -417,7 +422,7 @@ def test_operations_api_guards_and_dry_run_cycle(tmp_path, monkeypatch):
     with TestClient(control.app) as c:
         assert c.post("/api/operations/start", json={"settings": {"transport": "mqtt"}}).status_code == 409  # 송신 확인 필요
         blocked = c.post("/api/operations/start", json={"settings": {"transport": "mqtt"}, "confirm_mqtt": True})
-        assert blocked.status_code == 409 and "vault" in blocked.json()["detail"]  # 개발용 가명은 외부 브로커 불가
+        assert blocked.status_code == 409 and "Vault" in blocked.json()["detail"]  # 테스트 발급기는 외부 브로커 불가
         assert c.post("/api/operations/start", json={"settings": {"interval_ms": 10}}).status_code == 422
         assert c.post("/api/operations/stop", json={}).status_code == 409
         started = c.post("/api/operations/start", json={"settings": {"client_count": 1}})

@@ -3,6 +3,7 @@ from dataclasses import dataclass
 import json
 import math
 import re
+from services.control.vault_identity import is_vault_identity, vehicle_id_value
 
 
 @dataclass(frozen=True,slots=True)
@@ -29,10 +30,10 @@ def prepare_message(message):
 
 
 def with_vehicle_id(vehicle_id,wire):
-    """검증을 마친 본문 맨 앞에 vehicleId를 둔다. 식별자는 영문자·숫자·_- 만 허용한다."""
-    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}",vehicle_id):raise ValueError("vehicleId 형식을 확인하세요.")
+    """검증을 마친 본문 맨 앞에 Vault 접두어를 제외한 vehicleId를 둔다."""
+    if not is_vault_identity(vehicle_id) and not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}",vehicle_id):raise ValueError("vehicleId 형식을 확인하세요.")
     rest=wire.text[1:]
-    text='{"vehicleId":"'+vehicle_id+'"'+(","+rest if rest!="}" else "}")
+    text='{"vehicleId":"'+vehicle_id_value(vehicle_id)+'"'+(","+rest if rest!="}" else "}")
     return WireMessage(text,len(text.encode("utf-8")),wire.timestamp)
 
 

@@ -140,8 +140,7 @@ export function OperationsPanel({onActivity,renderMessages}:{onActivity:(text:st
     </section>
 
     <section className="card"><div className="panel-heading"><div><h2>차량 명부</h2><p className="note">{registry?`${registry.active.toLocaleString()} / ${registry.max_active.toLocaleString()}대 · 이상 이벤트 대상 ${registry.anomaly_eligible.toLocaleString()}대 · VIN 일련번호 잔여 ${registry.serial_remaining.toLocaleString()}`:"조회 중"}</p></div></div>
-      {registry?.send_identity==="synthetic_raw"?<p className="context-note">가명 VIN 생성 기능을 연결하기 전까지 토픽과 본문 vehicleId에 VIN(시뮬레이터 합성 VIN)을 보냅니다. 가명 VIN은 명부에만 보관합니다.</p>
-        :registry&&!registry.provider_allows_real_transport&&<p className="context-note">현재 가명 VIN은 개발용 발급기로 만든 값입니다. 외부 브로커(AWS) 전송에는 vault 연동이 필요하며, 로컬 브로커 검증에만 쓸 수 있습니다.</p>}
+      {registry&&!registry.provider_allows_real_transport&&<p className="context-note">Vault 연결 설정을 확인하세요. 가명 VIN을 받기 전에는 차량이 가명 대기 상태로 남습니다.</p>}
       {registry&&<div className="metric-grid">
         {Object.entries(registry.patterns).map(([k,v])=><div key={k}><span>{patternLabels[k]??k}</span><b>{v.count.toLocaleString()}대 · {v.percent}%</b></div>)}
         {statusFilters.slice(1).map(([k,label])=><div key={k}><span>{label}</span><b>{(registry.status[k]?.count??0).toLocaleString()}</b></div>)}

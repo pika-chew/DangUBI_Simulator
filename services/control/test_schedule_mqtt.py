@@ -10,6 +10,8 @@ import pytest
 from fastapi.testclient import TestClient
 from services.control import app as control
 from services.control.vin import trial_vins, is_valid
+from services.control.vault_identity import topic_vehicle_id, vehicle_id_value
+from services.control.test_vault import MockVault, mock_identity
 
 ROOT=Path(__file__).resolve().parents[2]
 
@@ -39,6 +41,7 @@ def mqtt_client(tmp_path,monkeypatch,fixture_binary,request):
         monkeypatch.setattr(control,"DB",tmp_path/"runs.sqlite3")
         monkeypatch.setattr(control,"CHECKPOINTS",control.CheckpointStore(tmp_path/"states.sqlite3"))
         monkeypatch.setattr(control,"MQTT_PROFILE",profile)
+        monkeypatch.setattr(control,"vault_provider",MockVault)
         with TestClient(control.app) as client:
             yield client,profile
     finally:
@@ -159,12 +162,12 @@ def test_schedule_mqtt_mapping_lifetimes_and_payload(mqtt_client,mode,lifetime,w
     for row in client.post("/api/schedules/preview",json=source).json()["trips"]:
         output=client.post(f'/api/schedules/obd/{row["vehicle_id"]}/{row["trip_key"]}',json={"schedule":source}).json()
         expected.extend((m["ts"],row["vehicle_id"],m) for m in output["messages"]+[output["trip"]])
-    # 시험 실행 본문은 {vehicleId(시험 VIN), ty, ts, pld}. 생성 내용은 조회 결과와 같다.
+    # 본문에서 Vault 접두어만 제거하고 토픽의 차량 구간을 인코딩한다.
     vins=trial_vins(v["vehicle_id"] for v in source["vehicles"])
     actual=[(s["message"]["ts"],s["vehicle_id"],{k:v for k,v in s["message"].items() if k!="vehicleId"}) for s in r["samples"]]
     assert actual==sorted(expected,key=lambda x:(x[0],x[1]))
-    assert all(list(s["message"])[0]=="vehicleId" and s["message"]["vehicleId"]==s["vin"]==vins[s["vehicle_id"]] for s in r["samples"])
-    assert all(s["topic"]==f'sim-test/{run_id}/{s["vin"]}/obd' for s in r["samples"])
+    assert all(list(s["message"])[0]=="vehicleId" and s["message"]["vehicleId"]==vehicle_id_value(mock_identity(s["vin"])) and s["vin"]==vins[s["vehicle_id"]] for s in r["samples"])
+    assert all(s["topic"]==f'sim-test/{run_id}/{topic_vehicle_id(mock_identity(s["vin"]))}/obd' for s in r["samples"])
     assert "cert_file" not in json.dumps(run) and str(profile) not in json.dumps(run)
     assert client.get("/api/workspace/records/"+plan["key"]).json()==plan
 
@@ -318,10 +321,10 @@ def test_schedule_mqtt_slow_client_does_not_block_other_and_global_pacing(mqtt_c
     for vehicle in ["v000001","v000002","v000003"]:
         vin=vins[vehicle]
         assert is_valid(vin) and vin[10]=="T"  # 시험 VIN(공장 T): 운영 VIN(공장 S)과 겹치지 않음
-        received=[m for topic,m in zip(report["topics"],report["messages"]) if topic.endswith(f"/{vin}/obd")]
+        received=[m for topic,m in zip(report["topics"],report["messages"]) if topic.endswith(f"/{topic_vehicle_id(mock_identity(vin))}/obd")]
         assert len(received)==6 and [m["ty"] for m in received]==[4]*5+[3]
         assert [m["ts"] for m in received]==sorted(m["ts"] for m in received)
-        assert all(set(m)=={"vehicleId","ty","ts","pld"} and m["vehicleId"]==vin for m in received)
+        assert all(set(m)=={"vehicleId","ty","ts","pld"} and m["vehicleId"]==vehicle_id_value(mock_identity(vin)) for m in received)
 
 
 @pytest.mark.parametrize("mqtt_client",["no_ack"],indirect=True)
@@ -489,7 +492,7 @@ def test_schedule_mqtt_automatic_fleet_window_preserves_microtrip_only(mqtt_clie
     assert r["generation_session"]["worker_count"]==4
     report=broker_report(profile)
     assert all(m["ty"]==4 and set(m)=={"vehicleId","ty","ts","pld"} for m in report["messages"])
-    assert {t.split("/")[-2] for t in report["topics"]}=={m["vehicleId"] for m in report["messages"]}
+    assert {t.split("/")[-2] for t in report["topics"]}=={topic_vehicle_id("vault:v1:"+m["vehicleId"]) for m in report["messages"]}
 
 
 @pytest.mark.parametrize("mqtt_client",["drop_ack_once"],indirect=True)

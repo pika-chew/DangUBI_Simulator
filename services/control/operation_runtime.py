@@ -29,6 +29,7 @@ from services.control.operation_plan import (MAX_OPERATION_VEHICLES, MIN_PARKING
 from services.control.traffic_focus import window_at
 from services.control.registry import Registry
 from services.control.schedule_publisher import SchedulePublisher
+from services.control.vault_identity import topic_vehicle_id, vehicle_id_value
 
 RUN_ID = "ops-main"
 CHECKPOINT_SECONDS = 5
@@ -343,7 +344,7 @@ class OperationController:
                 if different:
                     raise RuntimeError(f"복구 대기 운행 {len(snapshots):,}건은 비정상 종료 때 보내던 운행이라 당시 설정으로만 이어 보낼 수 있습니다. "
                                        f"다른 항목: {', '.join(different)}. 화면의 '당시 설정 불러오기'로 맞춘 뒤 시작하세요.")
-                if trip.get("worker_hash", worker_hash) != worker_hash or trip.get("alias", vehicle["pseudonym"]) != vehicle["wire_identity"] or trip.get("destination", destination) != destination:
+                if vehicle["wire_identity"] is None or trip.get("worker_hash", worker_hash) != worker_hash or trip.get("alias", vehicle["pseudonym"]) != vehicle["wire_identity"] or trip.get("destination", destination) != destination:
                     raise RuntimeError("복구할 운행의 Worker, 차량 식별자 또는 전송 대상이 바뀌었습니다. 기존 구성으로 복구하세요.")
             self.graceful.clear()
             self.pause_request.clear()
@@ -745,7 +746,7 @@ class OperationController:
             result["processed_messages"] += 1
             result["payload_bytes"] += wire.size
             if len(result["samples"]) < 10:
-                result["samples"].append({"vehicle_alias": vs["alias"], "client_id": vs["client"], "topic": f"{(mqtt or {}).get('topic_prefix', 'sim')}/{RUN_ID}/{vs['alias']}/obd", "message": wire.text[:2000]})
+                result["samples"].append({"vehicle_alias": vehicle_id_value(vs["alias"]), "client_id": vs["client"], "topic": f"{(mqtt or {}).get('topic_prefix', 'sim')}/{RUN_ID}/{topic_vehicle_id(vs['alias'])}/obd", "message": wire.text[:2000]})
             if mqtt_mode:
                 message_ty[id(wire)] = ty
                 if not publisher.enqueue("publish", hard_gate, vehicle_id=vs["alias"], message=wire):

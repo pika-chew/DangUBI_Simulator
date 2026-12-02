@@ -204,7 +204,7 @@ def test_history_identity_column_migration_and_legacy_rows(tmp_path):
     legacy = pseudo.history_trip(1, row["trip_key"])
     assert legacy["vehicleId"] == legacy["pseudonym"] and not legacy["identity_recorded"]
     page = regenerate(legacy, WORKER, None, None, 0, 1)
-    assert page["vehicleId"] == legacy["pseudonym"] and any("송신 식별자 기록이 없어" in w for w in page["warnings"])
+    assert page["vehicleId"] == legacy["pseudonym"] and any("송신 식별자가 기록되어 있지 않습니다" in w for w in page["warnings"])
     raw_mode = type(reg)(reg.path, reg.provider, synthetic_raw_vin=True)
     with sqlite3.connect(reg.path) as con:
         raw = con.execute("SELECT vin FROM vehicles WHERE id=1").fetchone()[0]

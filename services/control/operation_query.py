@@ -65,7 +65,7 @@ def generate(trip: dict, worker: Path, start_ms, end_ms, offset, limit, search_e
     same_worker = trip["worker_hash"] == worker_hash if trip["worker_hash"] else None
     warnings = ["메시지 원문은 저장하지 않습니다. 저장된 초기 상태와 당시 설정으로 같은 운행을 다시 생성한 결과이며 브로커 수신 기록이 아닙니다."]
     if not trip.get("identity_recorded"):
-        warnings.append("이 운행에 송신 식별자 기록이 없어 현재 VIN 모드를 기준으로 vehicleId를 표시합니다.")
+        warnings.append("이 운행에는 당시 송신 식별자가 기록되어 있지 않습니다.")
     if same_worker is False:
         warnings.insert(0, "현재 Worker가 이 운행을 보낸 당시 Worker와 다릅니다. 재생성 값이 실제로 보낸 값과 다를 수 있습니다.")
     elif same_worker is None:

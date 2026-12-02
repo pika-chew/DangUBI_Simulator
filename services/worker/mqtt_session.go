@@ -5,17 +5,33 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
 	"regexp"
+	"strings"
 	"sync"
 	"time"
 
 	mqtt "github.com/eclipse/paho.mqtt.golang"
 )
+
+var vaultVehicleID = regexp.MustCompile(`^vault:v1:[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$`)
+
+func (s *mqttSession) validVehicleID(id string) bool {
+	return s.validID.MatchString(id) || vaultVehicleID.MatchString(id)
+}
+
+func topicVehicleID(id string) string {
+	if !vaultVehicleID.MatchString(id) {
+		return id
+	}
+	digest, _ := base64.StdEncoding.DecodeString(strings.TrimPrefix(id, "vault:v1:"))
+	return "vault-v1-" + base64.RawURLEncoding.EncodeToString(digest)
+}
 
 // 기존 소량 실행과 일정 실행이 같은 TLS/세션 옵션을 사용한다.
 func newMQTTClient(p *MQTTProfile, id string, config *tls.Config) mqtt.Client {
@@ -174,7 +190,7 @@ func newMQTTSession(req Request) (*mqttSession, error) {
 		addClient(id)
 	}
 	for _, a := range req.Assignments {
-		if !validID.MatchString(a.VehicleID) || !validID.MatchString(a.ClientID) || s.vehicles[a.VehicleID] != "" || (s.persistent && s.clients[a.ClientID] == nil) {
+		if !s.validVehicleID(a.VehicleID) || !validID.MatchString(a.ClientID) || s.vehicles[a.VehicleID] != "" || (s.persistent && s.clients[a.ClientID] == nil) {
 			return nil, errors.New("고정 배정표를 확인하세요.")
 		}
 		s.vehicles[a.VehicleID] = a.ClientID
@@ -421,7 +437,7 @@ func (s *mqttSession) command(ctx context.Context, runID string, c streamCommand
 		}
 		identity := ""
 		if s.envelope {
-			identity = c.VehicleID
+			identity = strings.TrimPrefix(c.VehicleID, "vault:v1:")
 		}
 		encoded, ty, timestamp, tid, err := streamPayloadFor(c, s.parkingTrace != nil, identity)
 		if err != nil {
@@ -482,7 +498,7 @@ func (s *mqttSession) command(ctx context.Context, runID string, c streamCommand
 			}
 			s.mu.Unlock()
 			started := time.Now()
-			token := s.clients[id].Publish(fmt.Sprintf("%s/%s/%s/obd", s.profile.TopicPrefix, runID, c.VehicleID), 1, false, encoded)
+			token := s.clients[id].Publish(fmt.Sprintf("%s/%s/%s/obd", s.profile.TopicPrefix, runID, topicVehicleID(c.VehicleID)), 1, false, encoded)
 			s.publishMu.Unlock()
 			err := waitToken(ctx, token, time.Duration(s.profile.TimeoutMS)*time.Millisecond)
 			s.mu.Lock()
@@ -539,7 +555,7 @@ func (s *mqttSession) reassign(c streamCommand) error {
 	if !s.persistent {
 		return errors.New("차량 배정 변경은 상시 운영에서만 사용합니다.")
 	}
-	if !s.validID.MatchString(c.VehicleID) {
+	if !s.validVehicleID(c.VehicleID) {
 		return errors.New("차량 식별자를 확인하세요.")
 	}
 	s.mu.Lock()

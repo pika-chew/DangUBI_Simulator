@@ -21,6 +21,7 @@ import threading
 from typing import Protocol
 
 from services.control import vin as vin_codec
+from services.control.vault_identity import VERSION_PREFIX, is_vault_identity, vehicle_id_value
 
 SCHEMA = 1
 EXTERNAL_ID = re.compile(r"^[a-zA-Z0-9_-]{1,128}$")
@@ -88,12 +89,14 @@ def deficit_order(current: dict[str, int], weights: dict[str, float], count: int
 
 
 class Registry:
-    def __init__(self, path: Path, provider: PseudonymProvider, max_active: int = 25000, seed: int | None = None, *, synthetic_raw_vin: bool = False):
+    def __init__(self, path: Path, provider: PseudonymProvider, max_active: int = 25000, seed: int | None = None, *, synthetic_raw_vin: bool = False, vault_only: bool = False):
         self.path = Path(path)
         self.provider = provider
         self.synthetic_raw_vin = synthetic_raw_vin
+        self.vault_only = vault_only
         self.max_active = max_active
         self.lock = threading.Lock()
+        self.issue_lock = threading.Lock()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.connect() as con:
             con.executescript("""
@@ -140,6 +143,12 @@ class Registry:
                 con.execute("ALTER TABLE operation ADD COLUMN window_end_ms INTEGER")
             if "wire_identity" not in {row["name"] for row in con.execute("PRAGMA table_info(trip_history)")}:
                 con.execute("ALTER TABLE trip_history ADD COLUMN wire_identity TEXT")
+            if "vault_issued" not in {row["name"] for row in con.execute("PRAGMA table_info(vehicles)")}:
+                con.execute("ALTER TABLE vehicles ADD COLUMN vault_issued INTEGER NOT NULL DEFAULT 0")
+            if vault_only:
+                con.execute("""UPDATE vehicles SET pseudonym=NULL, status='pending_pseudonym', status_at=?
+                               WHERE vault_issued=0 AND status IN ('ready','driving')
+                               AND NOT EXISTS (SELECT 1 FROM vehicle_state s WHERE s.id=vehicles.id AND s.trip IS NOT NULL)""", (now(),))
             con.execute("INSERT OR IGNORE INTO meta VALUES ('schema', ?)", (str(SCHEMA),))
             con.execute("INSERT OR IGNORE INTO meta VALUES ('next_serial', '1')")
             # 명부 고유 seed: 같은 명부에서 특성 난수를 재현하기 위한 값이며 비밀이 아니다.
@@ -204,7 +213,7 @@ class Registry:
                     "commute_minutes": fixed.triangular(low, high, low + (high - low) * .3),
                     "trip_min_minutes": low, "trip_max_minutes": high,
                 }
-                con.execute("INSERT INTO vehicles VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                con.execute("INSERT INTO vehicles VALUES (?,?,?,?,?,?,?,?,?,?,?,0)",
                             (serial, raw, None, "pending_pseudonym", kind, int(anomaly[offset] == "1"),
                              json.dumps(traits), batch, stamp, stamp, None))
             con.execute("UPDATE meta SET value=? WHERE key='next_serial'", (str(first + count),))
@@ -215,11 +224,9 @@ class Registry:
 
     def issue_pseudonyms(self) -> dict:
         """가명 대기 차량을 묶음으로 발급 요청한다. 실패하면 대기 상태를 유지한다."""
-        with self.lock:
+        with self.issue_lock:
             with self.connect() as con:
                 rows = con.execute("SELECT id, vin FROM vehicles WHERE status='pending_pseudonym' ORDER BY id").fetchall()
-                taken = {r[0] for r in con.execute("SELECT pseudonym FROM vehicles WHERE pseudonym IS NOT NULL")}
-                raws = {r["vin"] for r in con.execute("SELECT vin FROM vehicles")}
             if not rows:
                 return {"requested": 0, "issued": 0, "provider": self.provider.name}
             try:
@@ -229,16 +236,20 @@ class Registry:
             invalid = 0
             issued = 0
             stamp = now()
-            with self.connect() as con:
+            with self.lock, self.connect() as con:
+                taken = {r[0] for r in con.execute("SELECT pseudonym FROM vehicles WHERE pseudonym IS NOT NULL")}
+                raws = {r["vin"] for r in con.execute("SELECT vin FROM vehicles")}
                 for row in rows:
                     alias = result.get(row["vin"]) if isinstance(result, dict) else None
-                    if not isinstance(alias, str) or not EXTERNAL_ID.fullmatch(alias) or alias in taken or alias in raws:
+                    valid = is_vault_identity(alias) if self.vault_only else isinstance(alias, str) and EXTERNAL_ID.fullmatch(alias)
+                    if not valid or alias in taken or alias in raws:
                         invalid += 1
                         continue
-                    taken.add(alias)
-                    con.execute("UPDATE vehicles SET pseudonym=?, status='ready', status_at=? WHERE id=? AND status='pending_pseudonym'",
-                                (alias, stamp, row["id"]))
-                    issued += 1
+                    updated = con.execute("UPDATE vehicles SET pseudonym=?, vault_issued=?, status='ready', status_at=? WHERE id=? AND status='pending_pseudonym'",
+                                          (alias, int(self.vault_only), stamp, row["id"])).rowcount
+                    if updated:
+                        taken.add(alias)
+                        issued += updated
             report = {"requested": len(rows), "issued": issued, "provider": self.provider.name}
             if invalid:
                 report["error"] = f"사용할 수 없는 가명 {invalid:,}건(누락·형식 오류·중복·원본 VIN과 동일). 해당 차량은 가명 대기로 유지됩니다."
@@ -313,14 +324,16 @@ class Registry:
             rows = con.execute("""SELECT v.id, v.vin, v.pseudonym, v.status, v.pattern, v.anomaly_eligible, v.traits,
                 s.start_day, s.last_end_ms, s.final, s.trip, COALESCE(p.confirmed_ts, s.confirmed_ts) AS confirmed_ts
                 FROM vehicles v LEFT JOIN vehicle_state s ON s.id=v.id LEFT JOIN vehicle_progress p ON p.id=s.id
-                WHERE v.pseudonym IS NOT NULL AND v.status IN (""" + marks + """) ORDER BY v.id""", allowed).fetchall()
+                WHERE v.pseudonym IS NOT NULL AND (?=0 OR v.vault_issued=1) AND v.status IN (""" + marks + """) ORDER BY v.id""",
+                               [int(self.vault_only), *allowed]).fetchall()
         return [self._session_row(r) for r in rows]
 
     def recovery_trips(self):
         with self.connect() as con:
-            rows = con.execute("""SELECT v.vin, v.pseudonym, s.trip FROM vehicle_state s
+            rows = con.execute("""SELECT v.vin, v.pseudonym, v.vault_issued, s.trip FROM vehicle_state s
                 JOIN vehicles v ON v.id=s.id WHERE s.trip IS NOT NULL AND v.status <> 'removed'""").fetchall()
-        return [{"pseudonym": row["pseudonym"], "wire_identity": self.wire_identity(row), "trip": json.loads(row["trip"])} for row in rows]
+        return [{"pseudonym": row["pseudonym"], "wire_identity": self.wire_identity(row) if not self.vault_only or row["vault_issued"] else None,
+                 "trip": json.loads(row["trip"])} for row in rows]
 
     def _session_row(self, r):
         fixed = {**json.loads(r["traits"]), "pattern": r["pattern"], "anomaly_eligible": bool(r["anomaly_eligible"])}
@@ -562,7 +575,7 @@ class Registry:
     @staticmethod
     def _public_vehicle(r):
         synthetic_vin = r["vin"] if r["vin"].startswith(vin_codec.VIRTUAL_WMI) and vin_codec.is_valid(r["vin"]) else None
-        return {"id": r["id"], "vin": synthetic_vin, "vin_masked": vin_codec.mask(r["vin"]), "pseudonym": r["pseudonym"],
+        return {"id": r["id"], "vin": synthetic_vin, "vin_masked": vin_codec.mask(r["vin"]), "pseudonym": vehicle_id_value(r["pseudonym"]),
                 "status": r["status"], "status_label": STATUS_LABELS[r["status"]], "pattern": r["pattern"],
                 "anomaly_eligible": bool(r["anomaly_eligible"]), "traits": json.loads(r["traits"]),
                 "batch_id": r["batch_id"], "registered_at": r["registered_at"], "status_at": r["status_at"]}
@@ -587,7 +600,7 @@ class Registry:
             if text.isdigit():
                 row = con.execute("SELECT * FROM vehicles WHERE id=?", (int(text),)).fetchone()
             else:
-                row = con.execute("SELECT * FROM vehicles WHERE pseudonym IN (?,?)", (text, text.upper())).fetchone()
+                row = con.execute("SELECT * FROM vehicles WHERE pseudonym IN (?,?,?)", (text, text.upper(), VERSION_PREFIX + text)).fetchone()
                 if row is None and text.upper().startswith(vin_codec.VIRTUAL_WMI):
                     row = con.execute("SELECT * FROM vehicles WHERE vin=?", (text.upper(),)).fetchone()
         return self._public_vehicle(row) if row else None
@@ -640,5 +653,5 @@ class Registry:
             raise RegistryError("운행 이력에 없는 운행입니다.")
         return {**self._history_row(row), "initial": json.loads(row["initial"]), "settings": json.loads(row["settings"]),
                 "worker_hash": row["worker_hash"], "anomaly_eligible": bool(row["anomaly_eligible"]),
-                "pseudonym": row["pseudonym"], "vehicleId": row["wire_identity"] or self.wire_identity(row),
+                "pseudonym": vehicle_id_value(row["pseudonym"]), "vehicleId": vehicle_id_value(row["wire_identity"] or (None if self.vault_only else self.wire_identity(row))),
                 "identity_recorded": bool(row["wire_identity"]), "seed": seed}

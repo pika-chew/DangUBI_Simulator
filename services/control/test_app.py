@@ -86,7 +86,7 @@ def test_mqtt_requires_server_and_user_confirmation(client, monkeypatch, tmp_pat
 def test_profile_never_saved_and_cap(client, monkeypatch, tmp_path):
     import json
     profile = json.loads((control.ROOT / "configs/mqtt.example.json").read_text())
-    profile.update(enabled=True, contract_reviewed=True, max_messages=1)
+    profile.update(enabled=True, contract_reviewed=True, max_messages=1, broker_url="ssl://127.0.0.1:8883")
     path = tmp_path / "profile.json"
     path.write_text(json.dumps(profile))
     monkeypatch.setattr(control, "MQTT_PROFILE", path)
@@ -201,7 +201,7 @@ def test_background_completion_and_no_network(client):
 def test_worker_failure_saved_and_recovery(client, monkeypatch, tmp_path):
     import json
     profile = json.loads((control.ROOT / "configs/mqtt.example.json").read_text())
-    profile.update(enabled=True, contract_reviewed=True)
+    profile.update(enabled=True, contract_reviewed=True, broker_url="ssl://127.0.0.1:8883")
     path = tmp_path / "profile.json"
     path.write_text(json.dumps(profile))
     monkeypatch.setattr(control, "MQTT_PROFILE", path)
@@ -1059,7 +1059,7 @@ def test_workspace_schedule_execution_matches_query_and_mapping(client):
     assert result['processed_messages']==result['planned_messages']==31
     assert result['microtrip_count']==30 and result['trip_count']==1
     vin=saved['result']['vehicle_vins']['v000001']
-    assert result['samples'][0]['message']=={'vehicleId':vin,**expected['messages'][0]}
+    assert result['samples'][0]['message']==expected['messages'][0]
     assert result['mqtt_published']==result['puback_count']==result['connected_clients']==0
     assert len(result['samples'])<=10
     assert result['assignments'][0]['vehicle_id']=='v000001' and result['assignments'][0]['vin']==vin

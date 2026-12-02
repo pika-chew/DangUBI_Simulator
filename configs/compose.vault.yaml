@@ -1,0 +1,27 @@
+# 인증 파일은 저장소 밖의 호스트 경로에서 읽기 전용으로 연결한다.
+services:
+  simulator:
+    environment:
+      DANGUBI_VAULT_ADDR: ${DANGUBI_VAULT_ADDR:?Vault HTTPS 주소를 지정하세요}
+      DANGUBI_VAULT_CA_FILE: /run/vault/ca.crt
+      DANGUBI_VAULT_ROLE_ID_FILE: /run/vault/role-id
+      DANGUBI_VAULT_SECRET_ID_FILE: /run/vault/secret-id
+    volumes:
+      - type: bind
+        source: ${DANGUBI_VAULT_CA_HOST_FILE:?Vault CA 파일을 지정하세요}
+        target: /run/vault/ca.crt
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${DANGUBI_VAULT_ROLE_ID_HOST_FILE:?Vault RoleID 파일을 지정하세요}
+        target: /run/vault/role-id
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${DANGUBI_VAULT_SECRET_ID_HOST_FILE:?Vault SecretID 파일을 지정하세요}
+        target: /run/vault/secret-id
+        read_only: true
+        bind:
+          create_host_path: false

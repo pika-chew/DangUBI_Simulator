@@ -14,7 +14,7 @@ func streamPayload(c streamCommand, trace bool) ([]byte, float64, float64, float
 }
 
 // identity가 있으면 상시 운영 본문 {vehicleId, ty, ts, pld}를 요구한다.
-// vehicleId는 맨 앞이어야 하고 토픽 차량(가명 VIN)과 같아야 한다. 순서 보존을 위해 원문 입력만 허용한다.
+// vehicleId는 맨 앞이어야 하고 발행에서 전달한 본문 규격의 식별자와 같아야 한다.
 func streamPayloadFor(c streamCommand, trace bool, identity string) ([]byte, float64, float64, float64, error) {
 	fail := func() ([]byte, float64, float64, float64, error) {
 		return nil, 0, 0, 0, errors.New("OBD 본문을 확인하세요.")

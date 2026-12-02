@@ -167,16 +167,25 @@ def test_summary_reports_send_identity_mode(tmp_path):
     assert Registry(reg.path, reg.provider, synthetic_raw_vin=True).summary()["send_identity"] == "synthetic_raw"
 
 
-def test_operation_vin_mode_defaults_to_vin(monkeypatch):
-    """가명 VIN 생성 기능 연결 전까지 서버 기본 송신 식별자는 VIN이다."""
-    from services.control.app import operation_vin_mode
-    monkeypatch.delenv("DANGUBI_OPERATION_VIN_MODE", raising=False)
-    assert operation_vin_mode() == "synthetic_raw"
-    monkeypatch.setenv("DANGUBI_OPERATION_VIN_MODE", "pseudonym")
-    assert operation_vin_mode() == "pseudonym"
-    monkeypatch.setenv("DANGUBI_OPERATION_VIN_MODE", "raw")
-    with pytest.raises(RuntimeError):
-        operation_vin_mode()
+def test_vault_only_migrates_legacy_vehicles_and_reuses_vault_identity(tmp_path):
+    from services.control.test_vault import MockVault, mock_identity
+    from services.control.vault import UnconfiguredVault
+
+    old = make(tmp_path)
+    old.register(1, SETTINGS)
+    migrated = Registry(old.path, UnconfiguredVault(), vault_only=True)
+    assert migrated.session_vehicles() == []
+    assert migrated.summary()["status"]["pending_pseudonym"]["count"] == 1
+    assert migrated.issue_pseudonyms()["issued"] == 0
+    reg = Registry(old.path, MockVault(), vault_only=True)
+    assert reg.issue_pseudonyms()["issued"] == 1
+    vehicle = reg.session_vehicles()[0]
+    with reg.connect() as con:
+        vin = con.execute("SELECT vin FROM vehicles").fetchone()[0]
+    assert vehicle["wire_identity"] == mock_identity(vin)
+    vehicle_id = mock_identity(vin).removeprefix("vault:v1:")
+    assert reg.find_vehicle(vehicle_id)["pseudonym"] == vehicle_id
+    assert Registry(old.path, UnconfiguredVault(), vault_only=True).session_vehicles()[0] == vehicle
 
 
 def test_checkpoint_progress_uses_narrow_table_and_status_filter(tmp_path):

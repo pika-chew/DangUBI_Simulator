@@ -59,8 +59,8 @@ def test_em_schedule_api_and_local_execution_samples(client,monkeypatch):
     assert response.status_code==202,response.text
     run=wait_workspace_job(client,response.json()["id"])
     assert run["result"]["job_state"]=="completed",run
-    # 시험 실행 표본은 {vehicleId(시험 VIN), ty, ts, pld}. profiles 스키마는 봉투 안쪽 본문을 검사한다.
-    assert all(s["message"]["vehicleId"]==s["vin"] for s in run["result"]["samples"])
+    # 송신 없는 실행에서는 Vault 발급을 생략하고 VIN은 조회 메타데이터에만 표시한다.
+    assert all("vehicleId" not in s["message"] and s["vin"] for s in run["result"]["samples"])
     messages=[{k:v for k,v in s["message"].items() if k!="vehicleId"} for s in run["result"]["samples"]]
     assert sum(m["ty"]==4 for m in messages)==2
     assert sum(m["ty"]==3 for m in messages)==1
