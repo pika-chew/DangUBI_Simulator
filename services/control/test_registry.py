@@ -211,6 +211,35 @@ def test_checkpoint_progress_uses_narrow_table_and_status_filter(tmp_path):
     assert [(v["id"], v["status"]) for v in reg.session_vehicles(("removing",))] == [(2, "removing")]
 
 
+def test_checkpoint_single_statement_matches_row_by_row_upsert(tmp_path):
+    """진행 위치를 한 문장(json_each)으로 써도 이전의 행별 실행과 남는 기록이 같다."""
+    reg = make(tmp_path)
+    reg.register(40, SETTINGS)
+    for v in reg.session_vehicles():
+        reg.ensure_start_day(v["id"], "2026-12-01")
+    base = 1_796_000_000_000  # 실제 가상 시각 크기(ms)
+    for vehicle in range(1, 41, 2):  # 홀수 차량만 운행 중
+        reg.save_trip_start(vehicle, {"key": f"k{vehicle}", "a": base, "b": base + 60000, "profile": "urban", "initial": {}})
+    reg.save_checkpoint(base, {v: base + v for v in range(1, 21)})  # 기존 행을 만든다(1~19 홀수)
+    progress = {v: base + 1000 + v for v in range(10, 41)}  # 기존 행 갱신·새 행·운행 아닌 차량 섞임
+    reference = tmp_path / "reference.db"
+    with sqlite3.connect(reg.path) as con, sqlite3.connect(reference) as ref:
+        con.backup(ref)
+        ref.executemany("INSERT INTO vehicle_progress(id, confirmed_ts) SELECT ?, ? WHERE EXISTS (SELECT 1 FROM vehicle_state WHERE id=? AND trip IS NOT NULL) ON CONFLICT(id) DO UPDATE SET confirmed_ts=excluded.confirmed_ts",
+                        [(v, ts, v) for v, ts in progress.items()])
+        expected = ref.execute("SELECT id, confirmed_ts, typeof(confirmed_ts) FROM vehicle_progress ORDER BY id").fetchall()
+    reg.save_checkpoint(base + 5000, progress)
+    with sqlite3.connect(reg.path) as con:
+        actual = con.execute("SELECT id, confirmed_ts, typeof(confirmed_ts) FROM vehicle_progress ORDER BY id").fetchall()
+        assert con.execute("SELECT virtual_checkpoint_ms FROM operation").fetchone()[0] == base + 5000
+    assert actual == expected
+    assert [row[0] for row in actual] == list(range(1, 41, 2))
+    assert {row[2] for row in actual} == {"integer"}
+    reg.save_checkpoint(base + 6000, {})  # 확인 메시지가 없던 구간도 가상 시각은 남긴다
+    with sqlite3.connect(reg.path) as con:
+        assert con.execute("SELECT virtual_checkpoint_ms FROM operation").fetchone()[0] == base + 6000
+
+
 def test_batched_trip_starts_match_single_and_discard_only_unsent(tmp_path):
     """운행 시작 기록을 묶어 남겨도 한 건씩 남긴 것과 같고, 보내지 않고 버린 운행만 기록에서 지운다."""
     def trip(key):

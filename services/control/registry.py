@@ -462,19 +462,27 @@ class Registry:
         """{차량: 마지막 PUBACK 확인 메시지 ts} 체크포인트."""
         if not progress:
             return
-        stamp = now()
         with self.connect() as con:
-            con.executemany("INSERT INTO vehicle_progress(id, confirmed_ts) SELECT ?, ? WHERE EXISTS (SELECT 1 FROM vehicle_state WHERE id=? AND trip IS NOT NULL) ON CONFLICT(id) DO UPDATE SET confirmed_ts=excluded.confirmed_ts",
-                            [(vehicle, ts, vehicle) for vehicle, ts in progress.items()])
+            self._upsert_progress(con, progress)
+
+    @staticmethod
+    def _upsert_progress(con, progress: dict):
+        """운행 중인 차량의 확인 시각만 좁은 표에 쓴다(운행 JSON 행은 다시 쓰지 않는다).
+        수천 대를 한 SQL 문장(json_each)으로 쓴다. executemany는 행마다 GIL을 놓았다 다시 잡아,
+        다른 스레드가 바쁘면 행마다 전환 간격(5ms)만큼 기다려 메인 루프가 수 초 멈출 수 있다."""
+        if not progress:
+            return
+        pairs = json.dumps([(int(vehicle), int(ts)) for vehicle, ts in progress.items()], separators=(",", ":"))
+        con.execute("""INSERT INTO vehicle_progress(id, confirmed_ts)
+                       SELECT json_extract(p.value, '$[0]'), json_extract(p.value, '$[1]') FROM json_each(?) p
+                       JOIN vehicle_state s ON s.id=json_extract(p.value, '$[0]') WHERE s.trip IS NOT NULL
+                       ON CONFLICT(id) DO UPDATE SET confirmed_ts=excluded.confirmed_ts""", (pairs,))
 
     def save_checkpoint(self, virtual_ms: int, progress: dict, state: str | None = None):
         """가상시각과 차량별 확인 지점을 한 트랜잭션에 보관한다."""
         stamp = now()
         with self.connect() as con:
-            if progress:
-                # 운행 중인 차량의 확인 시각만 좁은 표에 쓴다(운행 JSON 행은 다시 쓰지 않는다).
-                con.executemany("INSERT INTO vehicle_progress(id, confirmed_ts) SELECT ?, ? WHERE EXISTS (SELECT 1 FROM vehicle_state WHERE id=? AND trip IS NOT NULL) ON CONFLICT(id) DO UPDATE SET confirmed_ts=excluded.confirmed_ts",
-                                [(vehicle, ts, vehicle) for vehicle, ts in progress.items()])
+            self._upsert_progress(con, progress)
             con.execute("UPDATE operation SET virtual_checkpoint_ms=?, state=COALESCE(?,state), updated_at=? WHERE id=1",
                         (virtual_ms, state, stamp))
 
