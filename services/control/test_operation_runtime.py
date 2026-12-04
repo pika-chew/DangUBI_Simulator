@@ -319,11 +319,16 @@ def fixture_profile(tmp_path, request):
 
 
 @pytest.mark.skipif(not WORKER.is_file(), reason="Worker 필요")
-@pytest.mark.parametrize("synthetic_raw", [False, True])
-def test_mqtt_uses_fixed_operation_topic_client_and_identity(tmp_path, fixture_profile, synthetic_raw):
+@pytest.mark.parametrize("identity_mode", ["legacy", "raw", "vault"])
+def test_mqtt_uses_fixed_operation_topic_client_and_identity(tmp_path, fixture_profile, identity_mode):
+    from services.control.test_vault import MockVault
+    from services.control.vault_identity import topic_vehicle_id, vehicle_id_value
     reg = registry(tmp_path)
-    if synthetic_raw:
+    if identity_mode == "raw":
         reg = Registry(reg.path, reg.provider, synthetic_raw_vin=True)
+    elif identity_mode == "vault":
+        reg = Registry(reg.path, MockVault(), vault_only=True)
+        assert reg.issue_pseudonyms()["issued"] == 1
     info = reg.session_vehicles()[0]
     alias = info["wire_identity"]
     _, row = first_trip(reg)
@@ -344,12 +349,12 @@ def test_mqtt_uses_fixed_operation_topic_client_and_identity(tmp_path, fixture_p
     assert report["received"] == 4  # 남은 Microtrip 3건 + Trip 1건
     assert ops.live["result"]["confirmed_messages"] == 4
     assert [message["ty"] for message in report["messages"]] == [4, 4, 4, 3]
-    assert set(report["topics"]) == {f"{profile['topic_prefix']}/ops-main/{alias}/obd"}
+    assert set(report["topics"]) == {f"{profile['topic_prefix']}/ops-main/{topic_vehicle_id(alias)}/obd"}
     assert set(report["client_ids"]) == {"sim-ops-main-c001"}
-    assert all(m["vehicleId"] == alias for m in report["messages"])
+    assert all(m["vehicleId"] == vehicle_id_value(alias) for m in report["messages"])
     with sqlite3.connect(reg.path) as con:
         raw = con.execute("SELECT vin FROM vehicles").fetchone()[0]
-    if synthetic_raw:
+    if identity_mode == "raw":
         assert alias == raw and alias != info["pseudonym"]
     else:
         assert raw not in json.dumps(report)
@@ -402,6 +407,10 @@ def test_operations_api_guards_and_dry_run_cycle(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
     from services.control.test_app import control
     reg = registry(tmp_path)
+    _, row = first_trip(reg)
+    # 첫 운행 60초 전부터 시작한다. 처음 시작(첫 출발 시각부터)이면 첫 메시지가 stop보다 먼저 나갈 때
+    # 정상 중단이 진행 중 운행(2분)을 끝까지 보내 wait(20)을 넘긴다(기계 부하에 따른 간헐 실패).
+    reg.update_operation(last_stop="graceful", virtual_checkpoint_ms=row["start_ms"] - 60000)
     monkeypatch.setattr(control, "DB", tmp_path / "runs.sqlite3")
     monkeypatch.setattr(control, "CHECKPOINTS", control.CheckpointStore(tmp_path / "states.sqlite3"))
     monkeypatch.setattr(control, "WORKER", WORKER)
@@ -415,7 +424,7 @@ def test_operations_api_guards_and_dry_run_cycle(tmp_path, monkeypatch):
     with TestClient(control.app) as c:
         assert c.post("/api/operations/start", json={"settings": {"transport": "mqtt"}}).status_code == 409  # 송신 확인 필요
         blocked = c.post("/api/operations/start", json={"settings": {"transport": "mqtt"}, "confirm_mqtt": True})
-        assert blocked.status_code == 409 and "vault" in blocked.json()["detail"]  # 개발용 가명은 외부 브로커 불가
+        assert blocked.status_code == 409 and "Vault" in blocked.json()["detail"]  # 테스트 발급기는 외부 브로커 불가
         assert c.post("/api/operations/start", json={"settings": {"interval_ms": 10}}).status_code == 422
         assert c.post("/api/operations/stop", json={}).status_code == 409
         started = c.post("/api/operations/start", json={"settings": {"client_count": 1}})
@@ -683,3 +692,25 @@ def test_trip_start_is_recorded_with_first_page_and_discarded_if_never_sent(tmp_
     finally:
         ops.stop(force=True)
         ops.wait(20)
+
+
+@pytest.mark.skipif(not WORKER.is_file(), reason="Worker 필요")
+def test_trip_ends_at_same_time_are_recorded_in_one_batch(tmp_path):
+    """같은 시각에 끝나는 운행들의 종료 기록은 확인될 때마다 한 건씩이 아니라 모아서 커밋 1번으로 남긴다."""
+    reg = registry(tmp_path, count=3)
+    _, row = first_trip(reg)
+    for v in (1, 2, 3):  # 세 차량 모두 같은 시각에 끝나는 운행을 진행 중이던 상태
+        arm_recovery(reg, {**row, **trip_row(vehicle_key(v), row["start_ms"], row["end_ms"], row["road_profile"], 1000)},
+                     remaining_ms=8000)  # 종료가 첫 진행 위치 저장(5초)과 겹치지 않게 8초 뒤
+    singles, batches = [], []
+    original = reg.save_trip_ends
+    reg.save_trip_end = lambda *a, **k: singles.append(a)
+    reg.save_trip_ends = lambda items: (batches.append(len(items)), original(items))[1]
+    ops = controller(reg, clock=lambda: (row["end_ms"] - 8000) / 1000)
+    ops.start(SETTINGS)
+    assert wait_for(lambda: all(state(reg, v)[0] is None for v in (1, 2, 3)))
+    ops.stop()
+    assert ops.wait(20)
+    assert singles == [] and batches == [3]
+    assert all(state(reg, v)[1:] == (None, row["end_ms"]) for v in (1, 2, 3))
+    assert ops.live["result"]["trip_count"] == 3 and reg.operation()["last_stop"] == "graceful"

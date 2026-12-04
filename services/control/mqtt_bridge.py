@@ -52,7 +52,7 @@ class MQTTBridge:
                                       stderr=subprocess.DEVNULL,text=True,encoding="utf-8",bufsize=1)
         self.reader=threading.Thread(target=self._read,daemon=True)
         self.reader.start()
-        # 시험 실행 VIN: 토픽·본문 차량 식별자를 VIN으로 바꾸고 Worker가 vehicleId 봉투를 확인한다.
+        # 발급된 차량 식별자 원문으로 Worker가 vehicleId 봉투를 확인한다.
         alias=data.get("vehicle_alias") or {}
         assignments=[{"vehicle_id":alias.get(a["vehicle_id"],a["vehicle_id"]),"client_id":a["client_id"]} for a in data["assignments"]]
         start={"operation":"mqtt_stream","run_id":job.id,"mqtt":self.profile,"assignments":assignments}

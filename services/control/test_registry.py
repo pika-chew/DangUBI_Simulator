@@ -167,16 +167,25 @@ def test_summary_reports_send_identity_mode(tmp_path):
     assert Registry(reg.path, reg.provider, synthetic_raw_vin=True).summary()["send_identity"] == "synthetic_raw"
 
 
-def test_operation_vin_mode_defaults_to_vin(monkeypatch):
-    """가명 VIN 생성 기능 연결 전까지 서버 기본 송신 식별자는 VIN이다."""
-    from services.control.app import operation_vin_mode
-    monkeypatch.delenv("DANGUBI_OPERATION_VIN_MODE", raising=False)
-    assert operation_vin_mode() == "synthetic_raw"
-    monkeypatch.setenv("DANGUBI_OPERATION_VIN_MODE", "pseudonym")
-    assert operation_vin_mode() == "pseudonym"
-    monkeypatch.setenv("DANGUBI_OPERATION_VIN_MODE", "raw")
-    with pytest.raises(RuntimeError):
-        operation_vin_mode()
+def test_vault_only_migrates_legacy_vehicles_and_reuses_vault_identity(tmp_path):
+    from services.control.test_vault import MockVault, mock_identity
+    from services.control.vault import UnconfiguredVault
+
+    old = make(tmp_path)
+    old.register(1, SETTINGS)
+    migrated = Registry(old.path, UnconfiguredVault(), vault_only=True)
+    assert migrated.session_vehicles() == []
+    assert migrated.summary()["status"]["pending_pseudonym"]["count"] == 1
+    assert migrated.issue_pseudonyms()["issued"] == 0
+    reg = Registry(old.path, MockVault(), vault_only=True)
+    assert reg.issue_pseudonyms()["issued"] == 1
+    vehicle = reg.session_vehicles()[0]
+    with reg.connect() as con:
+        vin = con.execute("SELECT vin FROM vehicles").fetchone()[0]
+    assert vehicle["wire_identity"] == mock_identity(vin)
+    vehicle_id = mock_identity(vin).removeprefix("vault:v1:")
+    assert reg.find_vehicle(vehicle_id)["pseudonym"] == vehicle_id
+    assert Registry(old.path, UnconfiguredVault(), vault_only=True).session_vehicles()[0] == vehicle
 
 
 def test_checkpoint_progress_uses_narrow_table_and_status_filter(tmp_path):
@@ -211,6 +220,35 @@ def test_checkpoint_progress_uses_narrow_table_and_status_filter(tmp_path):
     assert [(v["id"], v["status"]) for v in reg.session_vehicles(("removing",))] == [(2, "removing")]
 
 
+def test_checkpoint_single_statement_matches_row_by_row_upsert(tmp_path):
+    """진행 위치를 한 문장(json_each)으로 써도 이전의 행별 실행과 남는 기록이 같다."""
+    reg = make(tmp_path)
+    reg.register(40, SETTINGS)
+    for v in reg.session_vehicles():
+        reg.ensure_start_day(v["id"], "2026-12-01")
+    base = 1_796_000_000_000  # 실제 가상 시각 크기(ms)
+    for vehicle in range(1, 41, 2):  # 홀수 차량만 운행 중
+        reg.save_trip_start(vehicle, {"key": f"k{vehicle}", "a": base, "b": base + 60000, "profile": "urban", "initial": {}})
+    reg.save_checkpoint(base, {v: base + v for v in range(1, 21)})  # 기존 행을 만든다(1~19 홀수)
+    progress = {v: base + 1000 + v for v in range(10, 41)}  # 기존 행 갱신·새 행·운행 아닌 차량 섞임
+    reference = tmp_path / "reference.db"
+    with sqlite3.connect(reg.path) as con, sqlite3.connect(reference) as ref:
+        con.backup(ref)
+        ref.executemany("INSERT INTO vehicle_progress(id, confirmed_ts) SELECT ?, ? WHERE EXISTS (SELECT 1 FROM vehicle_state WHERE id=? AND trip IS NOT NULL) ON CONFLICT(id) DO UPDATE SET confirmed_ts=excluded.confirmed_ts",
+                        [(v, ts, v) for v, ts in progress.items()])
+        expected = ref.execute("SELECT id, confirmed_ts, typeof(confirmed_ts) FROM vehicle_progress ORDER BY id").fetchall()
+    reg.save_checkpoint(base + 5000, progress)
+    with sqlite3.connect(reg.path) as con:
+        actual = con.execute("SELECT id, confirmed_ts, typeof(confirmed_ts) FROM vehicle_progress ORDER BY id").fetchall()
+        assert con.execute("SELECT virtual_checkpoint_ms FROM operation").fetchone()[0] == base + 5000
+    assert actual == expected
+    assert [row[0] for row in actual] == list(range(1, 41, 2))
+    assert {row[2] for row in actual} == {"integer"}
+    reg.save_checkpoint(base + 6000, {})  # 확인 메시지가 없던 구간도 가상 시각은 남긴다
+    with sqlite3.connect(reg.path) as con:
+        assert con.execute("SELECT virtual_checkpoint_ms FROM operation").fetchone()[0] == base + 6000
+
+
 def test_batched_trip_starts_match_single_and_discard_only_unsent(tmp_path):
     """운행 시작 기록을 묶어 남겨도 한 건씩 남긴 것과 같고, 보내지 않고 버린 운행만 기록에서 지운다."""
     def trip(key):
@@ -239,12 +277,31 @@ def test_batched_trip_starts_match_single_and_discard_only_unsent(tmp_path):
     assert [h[1] for h in hist] == ["k2", "k3"]          # 이력: 1번만 삭제
     assert json.loads(rows[2][1])["key"] == "k3"         # 3번: 확인된 메시지가 있으면 지우지 않음(안전장치)
     assert {v["id"]: v["confirmed_ts"] for v in many.session_vehicles()}[3] == 2000
+    # 종료 기록도 묶어 남긴 결과가 한 건씩 남긴 것과 같다.
+    one.save_confirmed({3: 2000})
+    for v in (1, 2, 3):
+        one.save_trip_end(v, 9000 + v, {"lat": v})
+    many.save_trip_ends([(v, 9000 + v, {"lat": v}) for v in (1, 2, 3)])
+
+    def ends(reg):
+        with sqlite3.connect(reg.path) as con:
+            return (con.execute("SELECT id, trip, confirmed_ts, last_end_ms, final FROM vehicle_state ORDER BY id").fetchall(),
+                    con.execute("SELECT COUNT(*) FROM vehicle_progress").fetchone()[0],
+                    con.execute("SELECT vehicle_id, trip_key, status, confirmed_ts FROM trip_history ORDER BY vehicle_id").fetchall())
+    rows, progress, hist = ends(many)
+    assert [r[1:] for r in rows] == [(None, None, 9000 + v, json.dumps({"lat": v})) for v in (1, 2, 3)] and progress == 0
+    assert hist == [(2, "k2", "completed", 9002), (3, "k3", "completed", 9003)]
+    assert ends(one)[0] == rows and ends(one)[1] == 0
 
 
-def test_reset_operation_clears_progress_and_preserves_roster(tmp_path):
-    reg = make(tmp_path)
+@pytest.mark.parametrize("vault_only", [False, True])
+def test_reset_operation_clears_progress_and_preserves_roster(tmp_path, vault_only):
+    from services.control.test_vault import MockVault
+
+    reg = make(tmp_path, MockVault() if vault_only else None, vault_only=vault_only)
     reg.register(4, SETTINGS)
     identities = [(v["id"], v["vin"], v["pseudonym"]) for v in reg.vehicles()["vehicles"]]
+    wire_identities = {v["id"]: v["wire_identity"] for v in reg.session_vehicles()}
     for vehicle in (1, 2, 3):
         reg.ensure_start_day(vehicle, "2026-12-01")
     settings = {"transport": "mqtt"}
@@ -265,7 +322,7 @@ def test_reset_operation_clears_progress_and_preserves_roster(tmp_path):
     with reg.connect() as source, sqlite3.connect(legacy) as target:
         source.backup(target)
         target.execute("ALTER TABLE operation DROP COLUMN reset_start_ms")
-    reg = Registry(legacy, reg.provider)
+    reg = Registry(legacy, reg.provider, vault_only=vault_only)
     assert reg.operation()["reset_start_ms"] is None
     assert reg.operation()["virtual_checkpoint_ms"] == 5000
     assert reg.history(1, 0, 10000)["total_trips"] == 1
@@ -282,4 +339,7 @@ def test_reset_operation_clears_progress_and_preserves_roster(tmp_path):
     vehicles = reg.vehicles()["vehicles"]
     assert [(v["id"], v["vin"], v["pseudonym"]) for v in vehicles] == identities
     assert {v["id"]: v["status"] for v in vehicles} == {1: "ready", 2: "removed", 3: "removed", 4: "ready"}
+    assert {v["id"]: v["wire_identity"] for v in reg.session_vehicles()} == {
+        i: wire_identities[i] for i in (1, 4)
+    }
     assert reg.register(1, SETTINGS)["first_id"] == 5

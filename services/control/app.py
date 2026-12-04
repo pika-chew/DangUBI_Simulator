@@ -12,7 +12,9 @@ from services.control.jobs import JobManager, ACTIVE
 from services.control.runtime import RuntimePaths
 from services.control.transmission_goal import assess
 from services.control.operating import PROFILES, MAX_VEHICLES, TRIAL_DAYS, TRIAL_DURATION_MS
-from services.control.registry import Registry, RegistryError, DevelopmentPseudonyms
+from services.control.registry import Registry, RegistryError
+from services.control.vault import UnconfiguredVault, VaultPseudonyms, VaultUnavailable
+from services.control.vault_identity import is_vault_identity
 from services.control.vin import trial_vins
 from pathlib import Path
 from typing import Any, Literal
@@ -42,23 +44,28 @@ MQTT_PROFILE = RUNTIME.mqtt_profile
 MQTT_LOCK = threading.Lock()
 CHECKPOINTS = CheckpointStore(RUNTIME.checkpoints)
 _REGISTRY = None
+_REGISTRY_LOCK = threading.Lock()
 _OPERATION = None
+_VAULT = None
+_VAULT_LOCK = threading.Lock()
 
 
-def operation_vin_mode() -> str:
-    """상시 운영 송신 식별자. 가명 VIN 생성 기능이 연결되기 전까지 기본은 원본(합성) VIN이다."""
-    mode = os.environ.get("DANGUBI_OPERATION_VIN_MODE", "synthetic_raw")
-    if mode not in ("synthetic_raw", "pseudonym"):
-        raise RuntimeError("DANGUBI_OPERATION_VIN_MODE는 synthetic_raw 또는 pseudonym입니다.")
-    return mode
+def vault_provider():
+    global _VAULT
+    with _VAULT_LOCK:
+        if _VAULT is None:
+            try:
+                _VAULT = VaultPseudonyms.from_environment()
+            except VaultUnavailable:
+                _VAULT = UnconfiguredVault()
+        return _VAULT
 
 
 def registry():
-    # 상시 운영 명부. 실제 vault 연동 전에는 개발용 가명 발급기만 연결한다(실제 전송 불가 표시).
     global _REGISTRY
-    if _REGISTRY is None:
-        _REGISTRY = Registry(RUNTIME.registry, DevelopmentPseudonyms(), max_active=MAX_VEHICLES,
-                             synthetic_raw_vin=operation_vin_mode() == "synthetic_raw")
+    with _REGISTRY_LOCK:
+        if _REGISTRY is None:
+            _REGISTRY = Registry(RUNTIME.registry, vault_provider(), max_active=MAX_VEHICLES, vault_only=True)
     return _REGISTRY
 @asynccontextmanager
 async def lifespan(_app):
@@ -302,6 +309,9 @@ def prepare_worker(body: RunRequest, operation: str, run_id: str):
         if not body.confirm_mqtt:
             raise HTTPException(409, detail="실제 MQTT 송신 확인을 선택하세요.")
         profile = mqtt_profile("small_test")
+        from urllib.parse import urlsplit
+        if urlsplit(profile["broker_url"]).hostname not in ("127.0.0.1", "::1"):
+            raise HTTPException(409, detail="외부 송신은 Vault 가명 VIN을 사용하는 저장 일정에서 시작하세요.")
         if body.generation and body.generation.duration_seconds >= profile["max_duration_seconds"]:
             raise HTTPException(422, detail="자동 운행시간은 실제 송신 전체 제한시간보다 짧아야 합니다. 접속·응답 시간도 필요합니다.")
         if body.config.client_count > profile["max_clients"] or body.config.vehicle_count * body.config.messages_per_vehicle > profile["max_messages"]:
@@ -686,11 +696,14 @@ def execute_saved_schedule(body: ScheduleExecutionRequest, recovery=None):
             raise HTTPException(409,detail="실제 MQTT 송신 확인을 선택하세요.")
         if body.force_end_trip:
             raise HTTPException(422,detail="시험용 종료 Trip은 실제 MQTT로 전송할 수 없습니다.")
-        if mode=="operations" and not body.realtime:
-            raise HTTPException(422,detail="이전 운영 프로필은 기본 전송만 지원합니다.")
         profile=mqtt_profile()
-        if mode=="operations" and profile["execution_profile"]!="operations":
-            raise HTTPException(409,detail="운영 MQTT 서버 프로필이 필요합니다. 현재 소량 시험 설정은 유지됩니다.")
+        if mode=="operations":
+            from urllib.parse import urlsplit
+            if profile["execution_profile"]!="operations":
+                raise HTTPException(409,detail="운영 MQTT 서버 프로필이 필요합니다.")
+            if not body.realtime or urlsplit(profile["broker_url"]).hostname not in ("127.0.0.1", "::1"):
+                raise HTTPException(422,detail="이전 운영 일정은 기본 전송·로컬 브로커 검증만 지원합니다. 외부 송신은 상시 운영에서 시작하세요.")
+            profile={**profile,"max_duration_seconds":min(profile["max_duration_seconds"],(end-start+999)//1000+600)}
         minimum_seconds = (end-start)/1000 if body.realtime else planned/profile["publish_per_second"]
         if clients>profile["max_clients"] or planned>profile["max_messages"] or minimum_seconds>=profile["max_duration_seconds"]:
             raise HTTPException(422,detail="서버 MQTT 연결·메시지·시간 상한을 초과했습니다. 접속·응답 여유를 포함해 일정을 줄이세요.")
@@ -700,14 +713,26 @@ def execute_saved_schedule(body: ScheduleExecutionRequest, recovery=None):
             if profile["max_duration_seconds"] < needed:
                 raise HTTPException(422,detail=f"서버 MQTT 프로필의 실행 시간 한도(max_duration_seconds {profile['max_duration_seconds']:,}초)가 일정 {int(minimum_seconds):,}초에 비해 여유가 부족합니다. "
                                                f"일시중지·재접속 대기를 고려해 {needed:,}초 이상으로 설정하세요.")
-        if mode=="operations":
-            profile={**profile,"max_duration_seconds":min(profile["max_duration_seconds"],(end-start+999)//1000+600)}
         if not WORKER.is_file():
             raise HTTPException(503,detail="Worker가 준비되지 않았습니다.")
     run_id = recovery["id"] if recovery else uuid4().hex
-    # 시험 실행은 VIN을 그대로 전송한다(가명처리 없음). 이전 운영 프로필(개발 측정) 경로는 기존 형식 유지.
-    vehicle_alias=plan_vins(fleet=source.fleet,schedule=source.schedule) if mode=="small_test" else {}
-    assignments=[{"vehicle_id":v,"client_id":f"sim-{run_id}-c{i%clients+1:03d}",**({"vin":vehicle_alias[v]} if vehicle_alias else {})} for i,v in enumerate(vehicle_ids)]
+    vins=plan_vins(fleet=source.fleet,schedule=source.schedule) if mode=="small_test" else {}
+    vehicle_alias={}
+    if profile and mode=="small_test":
+        if recovery:
+            vehicle_alias=recovery["result"]["schedule_checkpoint"].get("aliases", {})
+        else:
+            if JOBS.active_id() is not None:
+                raise HTTPException(409,detail="실행이 진행 중이거나 종료 중입니다.")
+            try:
+                issued=vault_provider().issue(list(vins.values()))
+            except VaultUnavailable:
+                raise HTTPException(503,detail="Vault 가명 VIN을 발급받지 못했습니다. 인증과 서버 상태를 확인하세요.") from None
+            vehicle_alias={vehicle:issued.get(vin) for vehicle,vin in vins.items()}
+        if (set(vehicle_alias)!=set(vehicle_ids) or not all(is_vault_identity(v) for v in vehicle_alias.values())
+                or len(set(vehicle_alias.values()))!=len(vehicle_ids)):
+            raise HTTPException(409,detail="모든 차량의 Vault 가명 VIN이 필요합니다. 발급되지 않은 일정이나 이전 실행은 송신할 수 없습니다.")
+    assignments=[{"vehicle_id":v,"client_id":f"sim-{run_id}-c{i%clients+1:03d}",**({"vin":vins[v]} if vins else {})} for i,v in enumerate(vehicle_ids)]
     config={"vehicle_count":len(vehicle_ids),"client_count":clients,"mapping_mode":body.mapping_mode,"messages_per_vehicle":0,"interval_ms":req.interval_ms,"connection_lifetime":body.connection_lifetime}
     request={"config":config,"execution_profile":mode,"transport":body.transport,"realtime":body.realtime,"source_plan_key":body.plan_key,"schedule_plan":source.model_dump(exclude_none=True),"force_end_trip":body.force_end_trip,"auto_resume":body.auto_resume}
     from services.control.execution_checkpoints import ExecutionCheckpoints
@@ -724,6 +749,7 @@ def execute_saved_schedule(body: ScheduleExecutionRequest, recovery=None):
     if len(vehicle_ids) > 100:
         data["sequential"] = True
     if vehicle_alias:data["vehicle_alias"]=vehicle_alias
+    if vins:data["vehicle_vins"]=vins
     if profile:data["mqtt"]=profile
     if mode == "small_test":
         if not WORKER.is_file():
@@ -851,10 +877,8 @@ def prepare_operation(body: StartOperation):
         if not body.confirm_mqtt:
             raise HTTPException(409, detail="실제 MQTT 송신 확인을 선택하세요.")
         profile=mqtt_profile()
-        from urllib.parse import urlsplit
-        loopback=urlsplit(profile["broker_url"]).hostname in ("127.0.0.1","::1")
-        if not (registry().synthetic_raw_vin or registry().provider.allows_real_transport or loopback):
-            raise HTTPException(409, detail="개발용 가명 발급기로 만든 가명 VIN은 외부 브로커 전송에 쓸 수 없습니다. vault 연동 후 사용하세요(로컬 브로커 검증만 허용).")
+        if not registry().provider.allows_real_transport:
+            raise HTTPException(409, detail="상시 운영 MQTT 송신에는 Vault 발급 설정이 필요합니다.")
         if profile["execution_profile"]!="operations":
             raise HTTPException(409, detail="운영 MQTT 서버 프로필이 필요합니다.")
         saved=registry().operation()
