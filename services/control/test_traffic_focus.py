@@ -97,7 +97,7 @@ def test_trial_fleet_focus_changes_schedule_and_reports():
 
 
 @pytest.mark.skipif(not WORKER.is_file(), reason="Worker 필요")
-def test_settings_change_restarts_automatically_and_can_be_cancelled(tmp_path):
+def test_settings_change_restarts_automatically_and_can_be_cancelled(tmp_path, monkeypatch):
     reg = Registry(tmp_path / "reg.sqlite3", DevelopmentPseudonyms(b"k" * 32), seed=9)
     reg.register(3, SHORT)
     noon = datetime(2026, 12, 1, 12, 0, tzinfo=KST).timestamp()
@@ -110,9 +110,14 @@ def test_settings_change_restarts_automatically_and_can_be_cancelled(tmp_path):
     with pytest.raises(RuntimeError, match="같습니다"):
         ops.apply_settings(quiet)
     changed = quiet.model_copy(update={"client_count": 2, "traffic_focus": TrafficFocus.model_validate(FOCUS)})
+    # 운행이 없으면 정상 중단이 즉시 끝날 수 있다. 대기 상태를 확인할 때까지 중단 신호 전달만 늦춘다.
+    signal_graceful_stop = ops.graceful.set
+    monkeypatch.setattr(ops.graceful, "set", lambda: None)
     ops.apply_settings(changed)
     assert ops.status()["pending_settings"]["changed"] == ["Client 수", "운행 집중 시간대"]
-    assert wait_for(lambda: ops.pending is None and ops.running(), timeout=30)
+    signal_graceful_stop()
+    assert wait_for(lambda: ops.pending is None and ops.running()
+                    and any(e["kind"] == "settings_restarted" for e in reg.events(20)), timeout=30)
     op = reg.operation()
     assert op["settings"]["client_count"] == 2 and op["settings"]["traffic_focus"]["windows"][0]["start"] == "08:20"
     kinds = [e["kind"] for e in reg.events(20)]
@@ -120,6 +125,7 @@ def test_settings_change_restarts_automatically_and_can_be_cancelled(tmp_path):
     # 취소: 정상 중단은 끝나고 새 설정은 적용하지 않는다.
     ops.apply_settings(quiet)
     ops.cancel_pending()
+    signal_graceful_stop()
     assert ops.wait(20)
     time.sleep(.5)
     assert not ops.running() and reg.operation()["settings"]["client_count"] == 2 and ops.pending is None
