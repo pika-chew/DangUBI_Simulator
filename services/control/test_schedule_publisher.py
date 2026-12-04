@@ -1,7 +1,10 @@
 """고정 Client 명령 순서와 공통 건수·바이트 예약을 검증한다."""
+import json
+from types import SimpleNamespace
+
 import pytest
 
-from services.control.mqtt_bridge import MQTTFailure
+from services.control.mqtt_bridge import MQTTBatchWriteFailure, MQTTBridge, MQTTFailure
 from services.control.schedule_publisher import SchedulePublisher
 
 
@@ -9,13 +12,17 @@ class Bridge:
     profile={"publish_per_second":70}
 
     def __init__(self):
-        self.pending={};self.sent=[];self.replies=[]
+        self.pending={};self.sent=[];self.replies=[];self.batches=[]
 
     def submit(self,command,**fields):
         identifier=len(self.sent)+1
         self.sent.append((identifier,command,fields))
         self.pending[identifier]=True
         return identifier
+
+    def submit_many(self, commands):
+        self.batches.append(commands)
+        return [self.submit(command, **fields) for command, fields in commands]
 
     def poll(self):
         if not self.replies:return None
@@ -178,3 +185,91 @@ def test_pause_compensation_and_compressed_offsets_preserve_payload():
     publisher.pump(origin_ms=100500)
     assert bridge.sent[0][2]["due_at_ms"]==135500
     assert bridge.sent[0][2]["message"] is message
+
+
+def test_ipc_batch_keeps_one_pending_per_client_and_confirms_each_id(monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr("services.control.schedule_publisher.time.monotonic", lambda: clock[0])
+    bridge = Bridge()
+    confirmed = []
+    publisher = SchedulePublisher(bridge, {}, {"a": "c1", "b": "c1", "c": "c2"},
+                                  on_confirm=lambda _, fields: confirmed.append(fields["vehicle_id"]),
+                                  ipc_batch=True)
+    for vehicle in ("a", "b", "c"):
+        publisher.enqueue("publish", lambda: True, vehicle_id=vehicle, message={"ts": 1000})
+    publisher.pump(origin_ms=10_000)
+    clock[0] += .001
+    publisher.pump(origin_ms=10_000)
+    assert not bridge.sent
+    clock[0] += .002
+    publisher.pump(allow_start=False, flush=True, origin_ms=20_000)
+    assert not bridge.sent
+    publisher.pump(origin_ms=20_000)
+    assert [fields["vehicle_id"] for _, fields in bridge.batches[0]] == ["a", "c"]
+    assert {fields["due_at_ms"] for _, fields in bridge.batches[0]} == {21_000}
+    assert publisher.state["in_flight"] == 2
+    bridge.replies = [2]
+    publisher.pump(flush=True)
+    assert confirmed == ["c"] and len(bridge.sent) == 2
+    bridge.replies = [1]
+    publisher.pump(allow_start=False, flush=True)
+    assert confirmed == ["c", "a"] and len(bridge.sent) == 2
+    publisher.pump(flush=True)
+    assert bridge.sent[-1][2]["vehicle_id"] == "b"
+    assert confirmed == ["c", "a"]
+    bridge.replies = [3]
+    publisher.pump(flush=True)
+    assert confirmed == ["c", "a", "b"] and publisher.reserved_count == 0
+
+
+def test_ipc_batch_encodes_separate_lines_and_preserves_ids_on_write_failure(monkeypatch):
+    from services.control import mqtt_bridge
+    from services.control.message_codec import prepare_message
+
+    bridge = MQTTBridge.__new__(MQTTBridge)
+    bridge.sequence = 0
+    bridge.limit = 4
+    bridge.closed = False
+    bridge.raw_supported = True
+    bridge.pending = {}
+    writes = []
+    bridge.process = SimpleNamespace(stdin=SimpleNamespace(write=writes.append, flush=lambda: None))
+    message = prepare_message({"ty": 4, "ts": 1, "pld": {}})
+    entries = [("publish", {"vehicle_id": vehicle, "message": message}) for vehicle in ("v1", "v2")]
+    assert bridge.submit_many(entries) == [1, 2]
+    assert len(writes) == 1
+    lines = [json.loads(line) for line in writes[0].splitlines()]
+    assert [line["id"] for line in lines] == [1, 2]
+    assert all(line["message_raw"] == {"ty": 4, "ts": 1, "pld": {}} for line in lines)
+    assert list(bridge.pending) == [1, 2]
+
+    monkeypatch.setattr(mqtt_bridge, "COMMAND_BATCH_BYTES", len(writes[0].splitlines()[0]) + 1)
+    def fail_after_write(text):
+        writes.append(text)
+        raise OSError("pipe closed")
+    bridge.process.stdin.write = fail_after_write
+    with pytest.raises(MQTTBatchWriteFailure) as failure:
+        bridge.submit_many(entries)
+    assert failure.value.attempted == (3,)
+    assert len(writes) == 2 and [json.loads(writes[-1])["id"]] == [3]
+    assert list(bridge.pending) == [1, 2, 3]
+
+
+def test_failed_batch_leaves_uncertain_command_active_and_unsent_queued():
+    bridge = Bridge()
+    publisher = SchedulePublisher(bridge, {}, {"a": "c1", "b": "c2"}, ipc_batch=True)
+    for vehicle in ("a", "b"):
+        publisher.enqueue("publish", lambda: True, vehicle_id=vehicle, message={"ts": 1})
+
+    def partial(commands):
+        identifier = bridge.submit(commands[0][0], **commands[0][1])
+        raise MQTTBatchWriteFailure("pipe closed", (identifier,))
+
+    bridge.submit_many = partial
+    with pytest.raises(MQTTBatchWriteFailure):
+        publisher.pump(flush=True)
+    assert list(publisher.active) == [1]
+    assert list(publisher.ready) == ["c2"]
+    assert publisher.state["in_flight"] == publisher.state["queued_messages"] == 1
+    publisher.discard()
+    assert publisher.state["discarded_queued"] == 1

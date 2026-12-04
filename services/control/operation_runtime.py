@@ -664,12 +664,12 @@ class OperationController:
                 if job.stop_requested:
                     return False
                 if publisher:
-                    publisher.pump(elapsed_ms=active_seconds() * 1000, origin_ms=wall + paused_seconds * 1000)
+                    publisher.pump(elapsed_ms=active_seconds() * 1000, origin_ms=wall + paused_seconds * 1000, flush=True)
                 if due is None or active_seconds() * 1000 >= due:
                     return True
                 time.sleep(min(.05, max(0, due / 1000 - active_seconds())))
 
-        def gate(due=None):
+        def gate(due=None, *, flush=False):
             while True:
                 wait_if_paused()
                 elapsed = active_seconds()
@@ -681,7 +681,8 @@ class OperationController:
                 if virtual_now() >= window_end and not live["stopping"]:
                     begin_graceful(f"기간 상한 {settings.duration_cap_days}일 도달")
                 if publisher:
-                    publisher.pump(elapsed_ms=elapsed * 1000, origin_ms=wall + paused_seconds * 1000)
+                    publisher.pump(elapsed_ms=elapsed * 1000, origin_ms=wall + paused_seconds * 1000,
+                                   flush=flush or (due is not None and elapsed * 1000 < due))
                 while removals:
                     finish_removal(removals.pop(0))
                 checkpoint()
@@ -765,7 +766,7 @@ class OperationController:
                 bridge.receive()
                 publisher = SchedulePublisher(bridge, result, client_by_alias, anchor, due_offset=lambda ts: ts - anchor,
                                               queue_capacity=min(4096, max(100, len(clients) * 2)), queue_bytes=8388608,
-                                              clients=clients, on_confirm=on_confirm)
+                                              clients=clients, on_confirm=on_confirm, ipc_batch=True)
                 for client in clients:
                     if not hard_gate():
                         break
@@ -781,7 +782,7 @@ class OperationController:
                     break
                 if live["stopping"] and bounded.peek(bounded.heads) is None:
                     break
-                if bounded.peek(bounded.heads) is None and not gate(None):
+                if bounded.peek(bounded.heads) is None and not gate(flush=True):
                     continue
                 if bounded.peek(bounded.heads) is None:
                     time.sleep(.2)

@@ -80,7 +80,7 @@ python scripts/container.py push --image dangubi-simulator:local-check --account
    - `정상 중단`은 새 운행을 막고 진행 운행과 전송 확인을 마칩니다. 다시 시작하면 저장된 가상시각 이후의 일정으로 이어갑니다. 기존 종료 예정 시각까지 이어갑니다. 종료 시각까지 마칠 수 없는 새 운행은 시작하지 않으며, 일시중지 동안 가상시계는 멈춥니다. 실제 MQTT에는 서버의 실제 실행시간 한도가 별도로 적용됩니다.
    - `강제 중단`, 전송 오류, 서버 종료 뒤에는 기존 설정으로 다시 시작하면 저장한 지점부터 복구합니다. 저장된 확인 지점보다 나중에 전송한 메시지는 재전송될 수 있습니다. 설정이나 저장된 전송 대상·Worker 식별이 달라지면 복구를 멈추고 오류를 표시합니다. 서버 시작 시 사용자가 재개를 선택합니다.
 7. **정리 보류**: 운행 중 제외하던 차량이 비정상 종료로 정리를 마치지 못하면 `정리 보류`가 됩니다. 목록에서 선택해 `정리 보류 재시도`(다음 운영 시작 때 남은 전송 마무리) 또는 `손실 기록 후 제외`를 고릅니다.
-8. **전송 형식**: 토픽 `{topic_prefix}/ops-main/{VIN}/obd`, Client ID `sim-ops-main-cNNN`, 본문 `{vehicleId, ty, ts, pld}`(이 순서, vehicleId = 토픽의 VIN). 계약은 `contracts/obd-development.json`의 `envelopes.operations`입니다. PUBACK은 브로커 수신 확인이며 후속 저장 성공이 아닙니다.
+8. **전송 형식**: 토픽 `{topic_prefix}/ops-main/{VIN}/obd`, Client ID `sim-ops-main-cNNN`, 본문 `{vehicleId, ty, ts, pld}`(이 순서, vehicleId = 토픽의 VIN). 계약은 `contracts/obd-development.json`의 `envelopes.operations`입니다. 상시 운영은 여러 Client의 발행 명령을 송신 Worker에 한 번에 전달할 수 있습니다. MQTT 발행과 PUBACK 수신 확인은 메시지별로 이루어집니다. PUBACK 확인 이후의 후속 저장은 수신 파이프라인에서 별도로 확인합니다.
 9. **함께 실행**: 상시 운영 중에도 시험 실행을 할 수 있습니다. 이전 운영 프로필 실행은 상시 운영과 함께 시작할 수 없습니다. 같은 서버 CPU·네트워크와 AWS 계정 할당량을 함께 쓰므로 시험이 운영 전송을 늦출 수 있습니다.
 10. **저장**: 명부·차량 상태·운영 기록·운행 이력은 `DANGUBI_REGISTRY_DB`(기본 `<데이터 폴더>/fleet-registry.sqlite3`)에 저장합니다. 컨테이너에서는 영속 볼륨에 두세요. 2만 대 규모의 장기 처리량·안정성은 별도 측정 대상입니다.
 11. **차량 운행 조회**: `차량 운행 조회`에 명부 번호, VIN 또는 가명 VIN을 넣거나, 차량 목록의 `운행 조회`를 누릅니다.

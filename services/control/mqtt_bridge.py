@@ -8,8 +8,19 @@ import time
 from services.control.message_codec import encode_command
 
 
+COMMAND_LINE_LIMIT = 262144
+COMMAND_BATCH_LIMIT = 16
+COMMAND_BATCH_BYTES = 262144
+
+
 class MQTTFailure(Exception):
     pass
+
+
+class MQTTBatchWriteFailure(MQTTFailure):
+    def __init__(self, message, attempted):
+        super().__init__(message)
+        self.attempted = attempted
 
 
 def mqtt_destination(profile):
@@ -63,15 +74,22 @@ class MQTTBridge:
             try:self.responses.put(None,timeout=2)
             except queue.Full:pass
 
-    def _write(self,command):
+    def _command_line(self, command):
         raw=encode_command(command,raw=self.raw_supported)+"\n"
-        cap=8388608 if command.get("operation")=="mqtt_stream" else 262144
-        if len(raw.encode())>cap:raise MQTTFailure("MQTT 명령 크기 상한을 초과했습니다.")
+        cap=8388608 if command.get("operation")=="mqtt_stream" else COMMAND_LINE_LIMIT
+        size=len(raw.encode())
+        if size>cap:raise MQTTFailure("MQTT 명령 크기 상한을 초과했습니다.")
+        return raw, size
+
+    def _write_raw(self, raw):
         try:
             self.process.stdin.write(raw)
             self.process.stdin.flush()
         except (ValueError,OSError) as error:
             raise MQTTFailure("MQTT 세션과 통신하지 못했습니다.") from error
+
+    def _write(self,command):
+        self._write_raw(self._command_line(command)[0])
 
     def submit(self,command,**fields):
         if self.closed or len(self.pending)>=self.limit:raise MQTTFailure("MQTT 진행 명령 상한을 확인하세요.")
@@ -81,6 +99,42 @@ class MQTTBridge:
         self.pending[identifier]=time.monotonic()
         self.cleaned=False
         return identifier
+
+    def submit_many(self, commands):
+        """기존 JSON 명령 줄을 한 번에 써도 응답 ID와 진행 한도는 건별이다."""
+        count = len(commands)
+        if self.closed or not 1 <= count <= COMMAND_BATCH_LIMIT or len(self.pending) + count > self.limit:
+            raise MQTTFailure("MQTT 진행 명령 상한을 확인하세요.")
+        identifiers = list(range(self.sequence + 1, self.sequence + count + 1))
+        self.sequence += count
+        lines = []
+        line_ids = []
+        size = 0
+
+        def send():
+            # 쓰기 중 실패하면 Worker가 이미 받은 명령을 알 수 없다. 응답 ID를
+            # 남겨 중단 정리에서 받을 수 있게 하고 이 묶음은 자동 재전송하지 않는다.
+            now = time.monotonic()
+            self.pending.update(dict.fromkeys(line_ids, now))
+            self.cleaned = False
+            self._write_raw("".join(lines))
+
+        try:
+            for identifier, (command, fields) in zip(identifiers, commands):
+                line, line_size = self._command_line(dict(id=identifier, command=command, **fields))
+                if lines and size + line_size > COMMAND_BATCH_BYTES:
+                    send()
+                    lines.clear()
+                    line_ids.clear()
+                    size = 0
+                lines.append(line)
+                line_ids.append(identifier)
+                size += line_size
+            send()
+        except MQTTFailure as error:
+            attempted = tuple(identifier for identifier in identifiers if identifier in self.pending)
+            raise MQTTBatchWriteFailure(str(error), attempted) from error
+        return identifiers
 
     def poll(self,wait=0,closing=False):
         try:reply=self.responses.get(timeout=wait)
