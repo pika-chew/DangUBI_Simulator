@@ -8,24 +8,45 @@ export function FocusEditor({value,onChange,disabled}:{value:TrafficFocus|null|u
   const windows=value?.windows??[];
   const issues=focusIssues(value);
   const patch=(i:number,next:Partial<FocusWindow>)=>onChange({windows:windows.map((w,n)=>n===i?{...w,...next}:w)});
+  const dayGroups=[["평일",[1,2,3,4,5]],["주말",[6,7]],["매일",[1,2,3,4,5,6,7]]] as const;
   return <div className="focus-editor">
-    <label className="schedule-check"><input type="checkbox" disabled={disabled} checked={!!value} onChange={e=>onChange(e.target.checked?{windows:[defaultFocusWindow()]}:null)}/>
-      운행 집중 시간대 사용 <InfoHint label="운행 집중 시간대" text="정한 시간대에 같은 순간 운행하는 차량 비율(구간 평균)이 목표에 가까워지도록, 일부 차량의 운행 하나를 시간대 쪽으로 옮깁니다. 운행 길이·횟수·주차 30분·쉬는 날은 바꾸지 않고 출발·도착은 흩어집니다." range={`시간대 1~3개 · 04:00~24:00 · 10분~4시간 · 목표 1~100% · 허용 ±${TOLERANCE_PERCENT}%p`}/></label>
+    <div className="focus-control">
+      <label className="schedule-check"><input type="checkbox" disabled={disabled} checked={!!value} onChange={e=>onChange(e.target.checked?{windows:[defaultFocusWindow()]}:null)}/> 운행 집중 시간대 사용</label>
+      <InfoHint label="운행 집중 시간대" text="차량의 출발 시간을 흩어 조정해 지정 구간의 평균 동시 운행 비율을 목표에 가깝게 맞춥니다." range={`시간대 1~3개 · 04:00~24:00 · 10분~4시간 · 목표 1~100% · 허용 ±${TOLERANCE_PERCENT}%p`}/>
+      <span className="note">{value?`${windows.length} / 3개 설정됨`:"기본 일정 사용 중"}</span>
+    </div>
     {windows.map((w,i)=><fieldset key={i} className="focus-window" disabled={disabled}>
       <legend>시간대 {i+1}</legend>
-      <div className="fields">
-        <label>시작<input type="time" step={60} value={w.start} onChange={e=>patch(i,{start:e.target.value})}/></label>
-        <label>종료<input type="time" step={60} value={w.end==="24:00"?"23:59":w.end} onChange={e=>patch(i,{end:e.target.value})}/></label>
-        <label><span className="label-line">목표 동시 운행 (%) <InfoHint label="목표 동시 운행" text="운영 차량 중 이 시간대에 같은 순간 운행하는 차량의 평균 비율입니다." range="1~100%"/></span>
-          <input type="number" min={1} max={100} value={w.target_percent} onChange={e=>patch(i,{target_percent:Number(e.target.value)})}/></label>
-        <label><span className="label-line">형태 <InfoHint label="형태" text="봉우리형은 가운데가 가장 많고 앞뒤로 줄어듭니다. 평탄형은 구간 내내 비슷합니다."/></span>
-          <select value={w.shape} onChange={e=>patch(i,{shape:e.target.value as FocusWindow["shape"]})}>{Object.entries(shapeLabels).map(([k,t])=><option key={k} value={k}>{t}</option>)}</select></label>
+      <div className="focus-window-grid">
+        <div className="focus-window-group">
+          <b>시간 범위 (KST)</b>
+          <div className="focus-window-fields">
+            <label>시작<input type="time" step={60} value={w.start} onChange={e=>patch(i,{start:e.target.value})}/></label>
+            <label>종료{w.end==="24:00"?<input readOnly value="24:00"/>:<input type="time" step={60} value={w.end} onChange={e=>patch(i,{end:e.target.value})}/>}</label>
+          </div>
+          <label className="schedule-check"><input type="checkbox" checked={w.end==="24:00"} onChange={e=>patch(i,{end:e.target.checked?"24:00":"23:59"})}/>자정까지 (24:00)</label>
+        </div>
+        <div className="focus-window-group">
+          <b>운행 분포</b>
+          <div className="focus-window-fields">
+            <label><span className="label-line">목표 동시 운행 (%) <InfoHint label="목표 동시 운행" text="이 시간대에 같은 순간 운행하는 차량의 평균 비율입니다." range="1~100%"/></span>
+              <input type="number" min={1} max={100} value={w.target_percent} onChange={e=>patch(i,{target_percent:Number(e.target.value)})}/></label>
+            <label><span className="label-line">형태 <InfoHint label="형태" text="봉우리형은 구간 가운데에 몰리고, 평탄형은 구간 내내 고르게 분포합니다."/></span>
+              <select value={w.shape} onChange={e=>patch(i,{shape:e.target.value as FocusWindow["shape"]})}>{Object.entries(shapeLabels).map(([k,t])=><option key={k} value={k}>{t}</option>)}</select></label>
+          </div>
+        </div>
       </div>
-      <div className="schedule-weekdays" role="group" aria-label={`시간대 ${i+1} 적용 요일`}>{weekdayNames.map((name,d)=><label key={name}><input type="checkbox" checked={w.weekdays.includes(d+1)}
-        onChange={e=>patch(i,{weekdays:e.target.checked?[...w.weekdays,d+1].sort((a,b)=>a-b):w.weekdays.filter(x=>x!==d+1)})}/>{name}</label>)}</div>
-      <button type="button" onClick={()=>onChange(windows.length>1?{windows:windows.filter((_,n)=>n!==i)}:null)}>시간대 {i+1} 삭제</button>
+      <div className="focus-days">
+        <div className="focus-days-heading"><b>적용 요일</b><div className="focus-day-presets" role="group" aria-label={`시간대 ${i+1} 요일 빠른 선택`}>
+          {dayGroups.map(([label,days])=><button type="button" key={label} aria-pressed={days.length===w.weekdays.length&&days.every(d=>w.weekdays.includes(d))}
+            onClick={()=>patch(i,{weekdays:[...days]})}>{label}</button>)}
+        </div></div>
+        <div className="schedule-weekdays" role="group" aria-label={`시간대 ${i+1} 적용 요일`}>{weekdayNames.map((name,d)=><label key={name}><input type="checkbox" checked={w.weekdays.includes(d+1)}
+          onChange={e=>patch(i,{weekdays:e.target.checked?[...w.weekdays,d+1].sort((a,b)=>a-b):w.weekdays.filter(x=>x!==d+1)})}/>{name}</label>)}</div>
+      </div>
+      <div className="focus-window-actions"><button type="button" onClick={()=>onChange(windows.length>1?{windows:windows.filter((_,n)=>n!==i)}:null)}>시간대 {i+1} 삭제</button></div>
     </fieldset>)}
-    {value&&<button type="button" disabled={disabled||windows.length>=3} onClick={()=>onChange({windows:[...windows,defaultFocusWindow(windows)]})}>시간대 추가</button>}
+    {value&&<div className="focus-window-actions"><button type="button" disabled={disabled||windows.length>=3} onClick={()=>onChange({windows:[...windows,defaultFocusWindow(windows)]})}>시간대 추가</button></div>}
     {issues.length>0&&<ul className="note">{issues.map(x=><li key={x}>{x}</li>)}</ul>}
   </div>;
 }

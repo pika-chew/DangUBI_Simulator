@@ -239,3 +239,47 @@ def test_batched_trip_starts_match_single_and_discard_only_unsent(tmp_path):
     assert [h[1] for h in hist] == ["k2", "k3"]          # 이력: 1번만 삭제
     assert json.loads(rows[2][1])["key"] == "k3"         # 3번: 확인된 메시지가 있으면 지우지 않음(안전장치)
     assert {v["id"]: v["confirmed_ts"] for v in many.session_vehicles()}[3] == 2000
+
+
+def test_reset_operation_clears_progress_and_preserves_roster(tmp_path):
+    reg = make(tmp_path)
+    reg.register(4, SETTINGS)
+    identities = [(v["id"], v["vin"], v["pseudonym"]) for v in reg.vehicles()["vehicles"]]
+    for vehicle in (1, 2, 3):
+        reg.ensure_start_day(vehicle, "2026-12-01")
+    settings = {"transport": "mqtt"}
+    reg.update_operation(state="paused", settings=settings, window_end_ms=90000)
+    trip = {"key": "k1", "a": 1000, "b": 9000, "profile": "urban", "initial": {}, "settings": settings}
+    reg.save_trip_start(1, trip)
+    reg.save_checkpoint(5000, {1: 3000})
+    reg.set_status([1], "driving")
+    reg.set_status([2], "cleanup_hold")
+    reg.set_status([3], "removed")
+    reg.save_focus_day("2026-12-01", "before-reset", {"old": True})
+    with pytest.raises(RegistryError, match="중지"):
+        reg.reset_operation(100000)
+    assert reg.recovery_trips() and reg.operation()["virtual_checkpoint_ms"] == 5000
+
+    reg.update_operation(state="stopped", last_stop="abnormal")
+    legacy = tmp_path / "legacy.sqlite3"
+    with reg.connect() as source, sqlite3.connect(legacy) as target:
+        source.backup(target)
+        target.execute("ALTER TABLE operation DROP COLUMN reset_start_ms")
+    reg = Registry(legacy, reg.provider)
+    assert reg.operation()["reset_start_ms"] is None
+    assert reg.operation()["virtual_checkpoint_ms"] == 5000
+    assert reg.history(1, 0, 10000)["total_trips"] == 1
+    assert [(v["id"], v["vin"], v["pseudonym"]) for v in reg.vehicles()["vehicles"]] == identities
+
+    reg.reset_operation(100000)
+    op = reg.operation()
+    assert op["reset_start_ms"] == 100000 and op["settings"] == settings
+    assert all(op[key] is None for key in ("virtual_checkpoint_ms", "window_end_ms", "last_stop"))
+    assert not reg.recovery_trips()
+    assert reg.history(1, 0, 10000)["total_trips"] == 0
+    assert reg.focus_day("2026-12-01", "before-reset") is None
+    assert [event["kind"] for event in reg.events()] == ["operation_reset"]
+    vehicles = reg.vehicles()["vehicles"]
+    assert [(v["id"], v["vin"], v["pseudonym"]) for v in vehicles] == identities
+    assert {v["id"]: v["status"] for v in vehicles} == {1: "ready", 2: "removed", 3: "removed", 4: "ready"}
+    assert reg.register(1, SETTINGS)["first_id"] == 5

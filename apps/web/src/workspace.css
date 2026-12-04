@@ -209,8 +209,24 @@ body { margin:0; }
 .studio { --series-1:#3987e5; --series-2:#d95926; }
 .studio[data-theme="light"] { --series-1:#2a78d6; --series-2:#eb6834; }
 .focus-editor { display:grid; gap:10px; }
-.focus-window { border:1px solid var(--border); border-radius:8px; padding:10px 12px; display:grid; gap:8px; }
-.focus-window legend { color:var(--muted); padding:0 4px; }
+.focus-control,.focus-days-heading,.focus-day-presets,.focus-window-actions { display:flex; align-items:center; flex-wrap:wrap; gap:8px; }
+.focus-control { padding:10px 12px; background:var(--well); border:1px solid var(--border); border-radius:8px; }
+.focus-control .note { margin:0 0 0 auto; }
+.focus-window { min-width:0; margin:0; border:1px solid var(--border); border-radius:8px; padding:12px; display:grid; gap:12px; }
+.focus-window legend { color:var(--text); font-weight:600; padding:0 5px; }
+.focus-window-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; }
+.focus-window-group,.focus-days { min-width:0; display:grid; gap:8px; align-content:start; }
+.focus-window-fields { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; }
+.focus-window-fields label,.focus-preview-controls label { display:grid; gap:4px; min-width:0; }
+.focus-window-fields :is(input,select) { width:100%; min-width:0; box-sizing:border-box; }
+.focus-days { border-top:1px solid var(--border); padding-top:10px; }
+.focus-days-heading { justify-content:space-between; }
+.focus-day-presets button[aria-pressed="true"] { background:var(--accent-bg); border-color:var(--accent); }
+.focus-preview-controls { margin-block:12px; padding:12px; border:1px solid var(--border); border-radius:8px; background:var(--well); align-items:end; }
+.operation-reset .delete-review { margin-top:10px; }
+.operation-reset .delete-review p:first-child { margin-top:0; }
+.operation-reset .schedule-actions { align-items:end; }
+@media(max-width:700px){.focus-window-grid{grid-template-columns:minmax(0,1fr)}}
 .focus-report { display:grid; gap:10px; }
 .focus-chart svg { width:100%; height:auto; min-height:160px; display:block; background:var(--well); border:1px solid var(--border); border-radius:10px; }
 .focus-chart text { font-size:13px; fill:var(--muted); }

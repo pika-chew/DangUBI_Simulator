@@ -138,6 +138,8 @@ class Registry:
             columns = {row["name"] for row in con.execute("PRAGMA table_info(operation)")}
             if "window_end_ms" not in columns:
                 con.execute("ALTER TABLE operation ADD COLUMN window_end_ms INTEGER")
+            if "reset_start_ms" not in columns:
+                con.execute("ALTER TABLE operation ADD COLUMN reset_start_ms INTEGER")
             if "wire_identity" not in {row["name"] for row in con.execute("PRAGMA table_info(trip_history)")}:
                 con.execute("ALTER TABLE trip_history ADD COLUMN wire_identity TEXT")
             con.execute("INSERT OR IGNORE INTO meta VALUES ('schema', ?)", (str(SCHEMA),))
@@ -287,13 +289,32 @@ class Registry:
         return data
 
     def update_operation(self, **fields):
-        allowed = {"state", "settings", "virtual_checkpoint_ms", "window_end_ms", "last_stop", "stop_reason", "error", "session_started_at"}
+        allowed = {"state", "settings", "virtual_checkpoint_ms", "window_end_ms", "reset_start_ms", "last_stop", "stop_reason", "error", "session_started_at"}
         if set(fields) - allowed:
             raise RegistryError("알 수 없는 운영 상태 항목입니다.")
         if "settings" in fields and fields["settings"] is not None:
             fields["settings"] = json.dumps(fields["settings"], ensure_ascii=False)
         with self.connect() as con:
             con.execute(f"UPDATE operation SET {', '.join(f'{k}=?' for k in fields)}, updated_at=? WHERE id=1", (*fields.values(), now()))
+
+    def reset_operation(self, start_ms: int):
+        """명부와 설정은 보존하고 실행 진행·운행 이력을 한 트랜잭션에서 비운다."""
+        with self.lock, self.connect() as con:
+            con.execute("BEGIN IMMEDIATE")
+            if con.execute("SELECT state FROM operation WHERE id=1").fetchone()[0] != "stopped":
+                raise RegistryError("상시 운영을 중지한 뒤 초기화하세요.")
+            stamp = now()
+            for table in ("vehicle_progress", "vehicle_state", "trip_history", "trip_settings", "focus_days", "operation_events"):
+                con.execute(f"DELETE FROM {table}")
+            con.execute("UPDATE vehicles SET status='ready', status_at=? WHERE status='driving'", (stamp,))
+            excluded = con.execute(
+                "UPDATE vehicles SET status='removed', status_at=? WHERE status IN ('removing','cleanup_hold')", (stamp,)
+            ).rowcount
+            con.execute("""UPDATE operation SET virtual_checkpoint_ms=NULL, window_end_ms=NULL,
+                last_stop=NULL, stop_reason=NULL, error=NULL, session_started_at=NULL,
+                reset_start_ms=?, updated_at=? WHERE id=1""", (start_ms, stamp))
+            con.execute("UPDATE meta SET value=? WHERE key='history_since'", (stamp,))
+            self.event(con, "operation_reset", {"start_ms": start_ms, "excluded": excluded})
 
     def wire_identity(self, row):
         if not self.synthetic_raw_vin:

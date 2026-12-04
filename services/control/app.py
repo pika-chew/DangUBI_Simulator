@@ -17,7 +17,7 @@ from services.control.vin import trial_vins
 from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 from fastapi import FastAPI, HTTPException, Request, Query
 from services.control.schedule import ScheduleRequest, plan as plan_schedule
@@ -809,6 +809,12 @@ class StopOperation(BaseModel):
     force: bool=False
 
 
+class ResetOperation(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+    start_date: date=Field(ge=date(1970, 1, 1), le=date(2099, 12, 31))
+    confirmation: Literal["운영 초기화"]
+
+
 class ResolveHold(BaseModel):
     model_config=ConfigDict(extra="forbid",strict=True)
     ids: list[int]=Field(min_length=1,max_length=MAX_VEHICLES)
@@ -889,6 +895,17 @@ def operations_cancel_settings():
     except RuntimeError as error:
         raise HTTPException(409, detail=str(error)) from error
     return operation().status()
+
+
+@app.post("/api/operations/reset")
+def operations_reset(body: ResetOperation):
+    from services.control.traffic_focus import midnight_ms
+    controller = operation()
+    try:
+        controller.reset(midnight_ms(body.start_date))
+    except (RuntimeError, RegistryError) as error:
+        raise HTTPException(409, detail=str(error)) from error
+    return controller.status()
 
 
 class FocusPreview(BaseModel):

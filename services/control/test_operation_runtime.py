@@ -261,7 +261,7 @@ def test_selected_fleet_and_virtual_window_survive_resume(tmp_path):
     reg = registry(tmp_path, count=3)
     midnight = datetime(2026, 11, 24, tzinfo=KST).timestamp()
     # 선택·기간 보존만 본다. 그날 운행이 없으면 처음 시작 가상시각은 실제 시작 시각이다.
-    settings = OperationSettings(vehicle_count=2, duration_cap_days=30, day_off_probability=1)
+    settings = OperationSettings(vehicle_count=2, duration_cap_days=7, day_off_probability=1)
     ops = controller(reg, clock=lambda: midnight)
     ops.start(settings)
     try:
@@ -269,12 +269,14 @@ def test_selected_fleet_and_virtual_window_survive_resume(tmp_path):
         assert [v["id"] for v in reg.session_vehicles() if v["status"] == "driving"] == [1, 2]
         deadline = reg.operation()["window_end_ms"]
         assert ops.first_departure(settings, int(midnight * 1000)) is None
-        assert deadline == int(midnight * 1000) + 30 * 86400000
+        assert deadline == int(midnight * 1000) + 7 * 86400000
         ops.stop(force=False)
         assert ops.wait(10)
-        ops.start(settings)
+        ops.start(settings.model_copy(update={"duration_cap_days": 30, "client_count": 2}))
         assert wait_for(lambda: ops.live.get("vehicles") == 2)
         assert reg.operation()["window_end_ms"] == deadline
+        assert reg.operation()["settings"]["duration_cap_days"] == 30
+        assert reg.operation()["settings"]["client_count"] == 2
         assert [v["id"] for v in reg.session_vehicles() if v["status"] == "driving"] == [1, 2]
     finally:
         if ops.running():
@@ -462,6 +464,31 @@ def test_first_start_begins_at_first_departure_of_start_day(tmp_path):
     finally:
         resumed.stop(force=True)
         resumed.wait(20)
+
+
+@pytest.mark.skipif(not WORKER.is_file(), reason="Worker 필요")
+def test_reset_restarts_from_selected_kst_date(tmp_path):
+    reg = registry(tmp_path, count=2)
+    selected = datetime(2026, 11, 24, tzinfo=KST).timestamp()
+    wall = datetime(2026, 12, 2, 12, tzinfo=KST).timestamp()
+    settings = OperationSettings(client_count=1, interval_ms=1000, day_off_probability=0)
+    ops = controller(reg, clock=lambda: wall)
+    reg.update_operation(virtual_checkpoint_ms=int(wall * 1000), window_end_ms=int(wall * 1000) + 86400000)
+    ops.reset(int(selected * 1000))
+    expected = ops.first_departure(settings, int(selected * 1000))
+    assert expected is not None and day_of(expected) == DAY
+    ops.start(settings)
+    try:
+        assert wait_for(lambda: ops.live.get("vehicles") == 2)
+        assert ops.live["virtual_anchor_ms"] == expected
+        assert reg.operation()["reset_start_ms"] is None
+        assert reg.operation()["window_end_ms"] == expected + 7 * 86400000
+        with pytest.raises(RuntimeError, match="중지"):
+            ops.reset(int(selected * 1000))
+    finally:
+        if ops.running():
+            ops.stop(force=True)
+            assert ops.wait(20)
 
 
 def _history(reg):

@@ -25,6 +25,8 @@ export function OperationsPanel({onActivity,renderMessages}:{onActivity:(text:st
   const [selected,setSelected]=useState<number[]>([]);
   const [events,setEvents]=useState<OperationEvent[]>([]);
   const [confirmMqtt,setConfirmMqtt]=useState(false),[confirmRemove,setConfirmRemove]=useState(false),[confirmForce,setConfirmForce]=useState(false);
+  const [resetOpen,setResetOpen]=useState(false);
+  const [resetDate,setResetDate]=useState(()=>kstDay(Date.now())),[resetText,setResetText]=useState("");
   const [busy,setBusy]=useState(false),[error,setError]=useState(""),[notice,setNotice]=useState("");
   const [inspect,setInspect]=useState<{id:number;token:number}|null>(null);
   const [previewDay,setPreviewDay]=useState(()=>kstDay(Date.now())),[focusPreview,setFocusPreview]=useState<FocusReport|null>(null);
@@ -55,11 +57,16 @@ export function OperationsPanel({onActivity,renderMessages}:{onActivity:(text:st
   const remaining=registry?registry.max_active-registry.active:0;
   const regIssues=registerIssues(register,remaining);
   const setIssues=settingIssues(settings);
+  const basicIssues=settingIssues({...settings,traffic_focus:null});
+  const previewBlock=!previewDay?"미리볼 날짜를 선택하세요."
+    :setIssues.length>basicIssues.length?"위에 표시된 시간대 입력을 수정하면 미리볼 수 있습니다."
+    :basicIssues[0];
   const recovery=status&&!status.running?status.recovery??null:null;
   const recoveryIssues=recovery?recoveryDiff(settings,recovery.settings):[];
   const running=!!status?.running;
   const change=status?.pending_settings??null;
   const waiting=change?.state==="waiting"||change?.state==="starting";
+  const canReset=!!status&&!running&&status.state==="stopped"&&!waiting;
   const changes=running&&status?.settings?recoveryDiff(settings,{...defaultOperationSettings,...status.settings}):[];
   const focusNow=status?.live?.focus??null;
   const live=status?.live?.result;
@@ -82,6 +89,21 @@ export function OperationsPanel({onActivity,renderMessages}:{onActivity:(text:st
         {!confirmForce?<button disabled={busy||!running} onClick={()=>setConfirmForce(true)}>강제 중단</button>
           :<span className="confirm-inline">진행 중 운행을 끊고 멈춥니다. 다음 시작 때 확인 지점부터 이어 보냅니다.<button disabled={busy} onClick={()=>{setConfirmForce(false);void act("강제 중단",()=>api("/api/operations/stop",{force:true}),"강제 중단 · 다음 시작 때 복구");}}>강제 중단 확인</button><button onClick={()=>setConfirmForce(false)}>취소</button></span>}
       </div></div>
+      {canReset&&<details className="schedule-advanced operation-reset" open={resetOpen} onToggle={e=>setResetOpen(e.currentTarget.open)}>
+        <summary>운영 초기화</summary>
+        {resetOpen&&<div className="delete-review">
+          <p>상시 운영의 진행 위치, 복구 대기, 운행 이력과 운영 이벤트를 삭제합니다. 차량 명부, VIN과 설정은 보존합니다. 제외 처리 중인 차량은 제외 상태로 정리합니다.</p>
+          <p>이미 외부로 보낸 데이터는 수신 측에 남습니다. 같은 날짜로 다시 운영하면 데이터가 중복 수신될 수 있습니다.</p>
+          <div className="schedule-actions">
+            <label>새 운영 시작일 (KST)<input type="date" min="1970-01-01" max="2099-12-31" value={resetDate} onChange={e=>setResetDate(e.target.value)}/></label>
+            <label>확인 문구 <strong>운영 초기화</strong><input value={resetText} onChange={e=>setResetText(e.target.value)} autoComplete="off"/></label>
+            <button type="button" disabled={busy||!resetDate||resetText!=="운영 초기화"} onClick={()=>void act("운영 초기화",async()=>{
+              await api("/api/operations/reset",{start_date:resetDate,confirmation:resetText});
+              setResetOpen(false);setResetText("");setConfirmMqtt(false);setFocusPreview(null);setInspect(null);setSelected([]);
+            },"운영 초기화 완료 · 설정을 확인하고 운영 시작을 누르세요.")}>기록 삭제 및 초기화</button>
+          </div>
+        </div>}
+      </details>}
       {change&&<div className="context-note" role="status"><b>{change.state==="blocked"?"설정 변경 · 자동 재시작 안 함":"설정 변경 대기 · 자동 재시작"}</b>
         <p>바뀐 항목: {change.changed.join(", ")}. {change.state==="blocked"?change.reason:change.state==="starting"?"새 설정으로 시작하고 있습니다.":`진행 중 운행${status?.live?.driving_now?` ${status.live.driving_now.toLocaleString()}대`:""}을 마치면 새 설정으로 자동 시작합니다. 멈춘 가상 시각에서 이어 갑니다.`}</p>
         {change.state!=="starting"&&<button disabled={busy} onClick={()=>void act("설정 변경 취소",()=>api("/api/operations/settings/cancel",{}),change.state==="blocked"?"설정 변경 대기를 정리했습니다":"자동 재시작 취소 · 정상 중단 후 멈춘 상태로 둡니다")}>{change.state==="blocked"?"대기 정리":"자동 재시작 취소"}</button>}</div>}
@@ -93,6 +115,7 @@ export function OperationsPanel({onActivity,renderMessages}:{onActivity:(text:st
           :recoveryIssues.length?<p>현재 입력이 당시 설정과 다릅니다: {recoveryIssues.join(", ")}. <button disabled={busy} onClick={()=>{setSettings({...defaultOperationSettings,...recovery.settings!});setConfirmMqtt(false);}}>당시 설정 불러오기</button></p>
           :<p>현재 입력이 당시 설정과 같습니다. 복구가 끝난 뒤 다음 시작부터 설정을 바꿀 수 있습니다.</p>}</div>}
       {status?.window_end_ms!=null&&<p className="note">가상 운영 종료 예정 · {formatKST(status.window_end_ms)} KST</p>}
+      {status?.reset_start_ms!=null&&<p className="context-note">다음 운영 시작일 · {kstDay(status.reset_start_ms)} KST</p>}
       <div className="metric-grid">
         <div><span>운영 차량</span><b>{(status?.live?.vehicles??registry?.status.driving?.count??0).toLocaleString()}</b></div>
         <div><span>가상 시각 <InfoHint label="가상 시각" text="메시지 ts의 기준입니다. 처음 시작 때 그날 첫 출발 시각에서 시작해 1배속으로 흐르므로 실제 시각보다 늦을 수 있습니다. 일시중지 동안 멈추고 재개하면 이어서 흐릅니다."/></span><b>{formatKST(status?.live?.virtual_now_ms??status?.virtual_checkpoint_ms)}</b></div>
@@ -114,9 +137,9 @@ export function OperationsPanel({onActivity,renderMessages}:{onActivity:(text:st
         <label><span className="label-line">전송 방식 <InfoHint label="전송 방식" text="송신 없는 생성은 외부로 보내지 않습니다. 실제 MQTT는 서버 운영 프로필이 필요합니다. 송신 식별자는 서버의 VIN 송신 모드를 따릅니다(기본 VIN)."/></span><select value={settings.transport} onChange={e=>{setSettings({...settings,transport:e.target.value as OperationSettings["transport"]});setConfirmMqtt(false);}}><option value="dry_run">송신 없는 생성</option><option value="mqtt">실제 MQTT 송신</option></select></label>
         <label><span className="label-line">Microtrip 주기 (초)</span>{num(settings.interval_ms/1000,n=>setSettings({...settings,interval_ms:Math.round(n*1000)}),1,60)}</label>
         <label><span className="label-line">Client 수 <InfoHint label="Client 수" text="연결 풀 크기입니다. 차량은 차량 수가 가장 적은 Client에 배정합니다." range="1~25,000 · 서버 상한 별도"/></span>{num(settings.client_count,n=>setSettings({...settings,client_count:n}),1,25000)}</label>
-        <label><span className="label-line">가상 운영 기간 (일) <InfoHint label="가상 운영 기간" text="일시중지 시간은 제외합니다. 종료 전에 마칠 수 있는 운행을 시작합니다." range="1~30일 · 기본 7일"/></span>{num(settings.duration_cap_days,n=>setSettings({...settings,duration_cap_days:n}),1,30)}</label>
+        <label><span className="label-line">가상 운영 기간 (일) <InfoHint label="가상 운영 기간" text="새 운영 기간을 정할 때 적용합니다. 기존 기간이 남아 있는 상태에서 재시작하면 표시된 종료 예정 시각까지 이어집니다." range="1~30일 · 기본 7일"/></span>{num(settings.duration_cap_days,n=>setSettings({...settings,duration_cap_days:n}),1,30)}</label>
         <label><span className="label-line">운영 차량 수 <InfoHint label="운영 차량 수" text="저장된 차량 명부에서 등록 순서로 선택합니다. 비워 두면 준비된 차량을 최대 20,000대까지 사용합니다." range="1~20,000대"/></span><input type="number" min={1} max={20000} placeholder="최대 20,000대" value={settings.vehicle_count??""} onChange={e=>setSettings({...settings,vehicle_count:e.target.value===""?null:Number(e.target.value)})}/></label>
-        <label><span className="label-line">하루 미운행 확률 (%)</span>{pct(settings.day_off_probability,n=>setSettings({...settings,day_off_probability:n}))}</label>
+        <label><span className="label-line">하루 미운행 확률 (%) <InfoHint label="하루 미운행 확률" text="정상 중단 후 새 설정으로 시작하면 가상 시각 이후의 새 운행에 적용합니다. 이미 참여 중인 차량은 같은 날의 남은 일정에도 적용할 수 있습니다."/></span>{pct(settings.day_off_probability,n=>setSettings({...settings,day_off_probability:n}))}</label>
         <label><span className="label-line">주말 운행 참여 확률 (%)</span>{pct(settings.weekend_activity_probability,n=>setSettings({...settings,weekend_activity_probability:n}))}</label>
       </div>
       <details className="schedule-advanced"><summary>고급 운영 설정</summary><div className="fields">
@@ -128,15 +151,19 @@ export function OperationsPanel({onActivity,renderMessages}:{onActivity:(text:st
       </div></details>
       <details className="schedule-advanced" open={!!settings.traffic_focus}><summary>운행 집중 시간대</summary>
         <FocusEditor value={settings.traffic_focus} onChange={next=>{setSettings({...settings,traffic_focus:next});setFocusPreview(null);}}/>
-        {settings.traffic_focus&&<div className="schedule-actions">
-          <label>미리보기 날짜 (KST)<input type="date" value={previewDay} onChange={e=>{setPreviewDay(e.target.value);setFocusPreview(null);}}/></label>
-          <button type="button" disabled={busy||setIssues.length>0} onClick={()=>void act("집중 미리보기",async()=>setFocusPreview(await api<FocusReport>("/api/operations/focus/preview",{settings,date:previewDay})))}>집중 미리보기</button></div>}
+        {settings.traffic_focus&&<div className="focus-preview-controls">
+          <p className="note">선택한 날짜의 기본 일정과 집중 적용 후 예상 운행량을 비교합니다. 운영을 시작하거나 전송하지 않습니다.</p>
+          <div className="schedule-actions">
+            <label>미리보기 날짜 (KST)<input type="date" value={previewDay} onChange={e=>{setPreviewDay(e.target.value);setFocusPreview(null);}}/></label>
+            <button type="button" disabled={busy||!!previewBlock} aria-describedby={previewBlock?"operation-focus-preview-block":undefined} onClick={()=>void act("집중 미리보기",async()=>setFocusPreview(await api<FocusReport>("/api/operations/focus/preview",{settings,date:previewDay})))}>집중 미리보기</button>
+          </div>
+          {previewBlock&&<p className="note" id="operation-focus-preview-block">{previewBlock}</p>}
+        </div>}
         {focusPreview&&<><p className="note">{focusPreview.date} · 현재 명부에서 운영에 넣을 {focusPreview.vehicles.toLocaleString()}대 기준 예상입니다. 실제 운영은 그 날짜를 처음 쓸 때의 운영 차량으로 정하고 고정합니다.</p><FocusReportView report={focusPreview}/></>}
       </details>
-      {setIssues.length>0&&<ul className="note">{setIssues.map(i=><li key={i}>{i}</li>)}</ul>}
+      {basicIssues.length>0&&<ul className="note">{basicIssues.map(i=><li key={i}>{i}</li>)}</ul>}
       {settings.transport==="mqtt"&&<label className="schedule-check"><input type="checkbox" checked={confirmMqtt} onChange={e=>setConfirmMqtt(e.target.checked)}/>설정된 브로커로 실제 전송하는 데 동의합니다.</label>}
       </fieldset>
-      <p className="note">토픽 (접두어)/ops-main/(송신 VIN)/obd · Client sim-ops-main-cNNN · 본문 {"{vehicleId, ty, ts, pld}"}. 처음 시작하면 가상 시각이 그날(KST)의 가장 이른 출발 시각부터 흐르고, 시작 때 들어간 차량은 그날 운행을 모두 보냅니다. 운영 중에 추가한 차량은 다음 가상 날짜부터 운행합니다.</p>
     </section>
 
     <section className="card"><div className="panel-heading"><div><h2>차량 명부</h2><p className="note">{registry?`${registry.active.toLocaleString()} / ${registry.max_active.toLocaleString()}대 · 이상 이벤트 대상 ${registry.anomaly_eligible.toLocaleString()}대 · VIN 일련번호 잔여 ${registry.serial_remaining.toLocaleString()}`:"조회 중"}</p></div></div>
@@ -187,6 +214,7 @@ export function OperationsPanel({onActivity,renderMessages}:{onActivity:(text:st
 
 function describe(e:OperationEvent):string {
   const d=e.detail;
+  if(e.kind==="operation_reset")return `새 시작일 ${kstDay(Number(d.start_ms))} KST${d.excluded?` · 제외 확정 ${d.excluded}대`:""}`;
   if(e.kind==="start")return `${d.transport==="mqtt"?"MQTT":"송신 없는 생성"}${d.recovering?" · 확인 지점부터 복구":""}`;
   if(e.kind==="stopping"||e.kind==="graceful_stop")return String(d.reason??"");
   if(e.kind==="abnormal_stop")return `${d.error??"강제 중단"}${d.cleanup_hold?` · 정리 보류 ${d.cleanup_hold}대`:""}`;

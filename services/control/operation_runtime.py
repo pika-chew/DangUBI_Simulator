@@ -259,7 +259,7 @@ class OperationController:
     def status(self):
         op = self.registry.operation()
         live = dict(self.live) if self.running() else {}
-        return {**{k: op[k] for k in ("state", "settings", "last_stop", "stop_reason", "error", "virtual_checkpoint_ms", "window_end_ms", "session_started_at")},
+        return {**{k: op[k] for k in ("state", "settings", "last_stop", "stop_reason", "error", "virtual_checkpoint_ms", "window_end_ms", "reset_start_ms", "session_started_at")},
                 "running": self.running(), "live": live, "registry": self.registry.summary(),
                 "recovery": None if self.running() else self.recovery(op), "pending_settings": self.pending_status()}
 
@@ -320,6 +320,16 @@ class OperationController:
                 raise RuntimeError("취소할 설정 변경 대기가 없습니다.")
             self.pending = None
         self.registry.add_event("settings_change_cancelled", {})
+
+    def reset(self, start_ms: int):
+        with self.lock:
+            if self.running():
+                raise RuntimeError("상시 운영을 중지한 뒤 초기화하세요.")
+            if self.pending and self.pending["state"] in ("waiting", "starting"):
+                raise RuntimeError("설정 변경 자동 재시작을 먼저 취소하세요.")
+            self.registry.reset_operation(start_ms)
+            self.pending = None
+            self.live = {}
 
     def start(self, settings: OperationSettings, mqtt=None, from_restart=False):
         with self.lock:
@@ -386,8 +396,10 @@ class OperationController:
         anchor = wall if fresh else int(op["virtual_checkpoint_ms"])
         planner = FocusPlanner(settings, registry.seed(), registry)
         if fresh:
-            # 처음 시작: 시작일(실제 날짜, KST)의 가장 이른 출발 시각부터 가상시각을 시작해 그날 운행을 모두 보낸다.
-            anchor = self.first_departure(settings, wall, planner) or wall
+            # 초기화로 지정한 날짜 또는 실제 날짜의 가장 이른 출발 시각부터 시작한다.
+            start_reference = wall if op["reset_start_ms"] is None else op["reset_start_ms"]
+            first = self.first_departure(settings, start_reference, planner)
+            anchor = start_reference if first is None else first
         window_end = op["window_end_ms"]
         if window_end is None or anchor >= window_end:
             window_end = anchor + int(settings.duration_cap_days * self.day_seconds * 1000)
@@ -399,7 +411,7 @@ class OperationController:
                             "vehicles": 0, "virtual_end_ms": window_end, "stopping": False, "stop_reason": None}
         session_id = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         registry.update_operation(state="running", last_stop=None, stop_reason=None, session_started_at=session_id,
-                                  virtual_checkpoint_ms=anchor, window_end_ms=window_end)
+                                  virtual_checkpoint_ms=anchor, window_end_ms=window_end, reset_start_ms=None)
         registry.add_event("start", {"recovering": recovering, "virtual_anchor_ms": anchor, "transport": settings.transport})
         generator = OperationGenerator(registry, self.worker, settings, seed)
         vstates = {}                # 내부 차량키 → 실행 상태
@@ -679,7 +691,7 @@ class OperationController:
                 if self.graceful.is_set() and not live["stopping"]:
                     begin_graceful(self.graceful_reason)
                 if virtual_now() >= window_end and not live["stopping"]:
-                    begin_graceful(f"기간 상한 {settings.duration_cap_days}일 도달")
+                    begin_graceful("가상 운영 종료 예정 시각 도달 (기간 상한)")
                 if publisher:
                     publisher.pump(elapsed_ms=elapsed * 1000, origin_ms=wall + paused_seconds * 1000,
                                    flush=flush or (due is not None and elapsed * 1000 < due))
