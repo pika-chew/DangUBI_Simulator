@@ -262,7 +262,8 @@ class OperationController:
         live = dict(self.live) if self.running() else {}
         return {**{k: op[k] for k in ("state", "settings", "last_stop", "stop_reason", "error", "virtual_checkpoint_ms", "window_end_ms", "reset_start_ms", "session_started_at")},
                 "running": self.running(), "live": live, "registry": self.registry.summary(),
-                "recovery": None if self.running() else self.recovery(op), "pending_settings": self.pending_status()}
+                "recovery": None if self.running() else self.recovery(op), "pending_settings": self.pending_status(),
+                "totals": self.registry.operation_totals()}
 
     def pending_status(self):
         pending = self.pending
@@ -421,6 +422,7 @@ class OperationController:
         client_by_alias = {}
         progress = {}               # 차량 id → 마지막 확인 ts (체크포인트 대기)
         mqtt_mode = settings.transport == "mqtt"
+        totals_base = registry.operation_totals()[settings.transport]
         bridge = publisher = generation = bounded = None
         restart = {"flag": False}
         last_checkpoint = [time.monotonic()]
@@ -644,7 +646,11 @@ class OperationController:
             head = bounded.peek(bounded.heads) if bounded else None
             queued_due = head["due"] if head else current
             flush_ends()  # 종료 기록이 먼저: 끝난 운행의 확인 시각을 다음 운행 진행 위치로 쓰지 않는다
-            registry.save_checkpoint(max(anchor, min(current, queued_due)), progress, state)
+            totals = (totals_base["generated"] + result["processed_messages"],
+                      totals_base["confirmed"] + result["confirmed_messages"],
+                      totals_base["trips"] + result["trip_count"],
+                      totals_base["microtrips"] + result["microtrip_count"], settings.transport)
+            registry.save_checkpoint(max(anchor, min(current, queued_due)), progress, state, totals=totals)
             progress.clear()
             live["virtual_now_ms"] = current
             sample_memory()

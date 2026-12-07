@@ -137,6 +137,25 @@ class Registry:
                     day TEXT NOT NULL, digest TEXT NOT NULL, data TEXT NOT NULL, created_at TEXT NOT NULL,
                     PRIMARY KEY (day, digest));
             """)
+            con.execute("""CREATE TABLE IF NOT EXISTS operation_totals (
+                transport TEXT PRIMARY KEY, generated INTEGER NOT NULL DEFAULT 0,
+                confirmed INTEGER NOT NULL DEFAULT 0, trips INTEGER NOT NULL DEFAULT 0,
+                microtrips INTEGER NOT NULL DEFAULT 0, legacy_trips INTEGER NOT NULL DEFAULT 0,
+                legacy_microtrips INTEGER NOT NULL DEFAULT 0, legacy_excluded INTEGER NOT NULL DEFAULT 0)""")
+            if not con.execute("SELECT 1 FROM operation_totals WHERE transport='mqtt'").fetchone():
+                con.execute("""INSERT INTO operation_totals(transport, legacy_trips, legacy_microtrips, legacy_excluded)
+                    SELECT 'mqtt', COALESCE(SUM(eligible),0),
+                        COALESCE(SUM(CASE WHEN eligible THEN (span + period - 1) / period ELSE 0 END),0),
+                        COALESCE(SUM(NOT eligible),0)
+                    FROM (
+                        SELECT h.end_ms-h.start_ms AS span,
+                            CAST(json_extract(s.settings, '$.interval_ms') AS INTEGER) AS period,
+                            h.status='completed' AND h.recoveries=0 AND h.end_ms>h.start_ms
+                              AND COALESCE(CAST(json_extract(s.settings, '$.interval_ms') AS INTEGER)>0,0) AS eligible
+                        FROM trip_history h JOIN trip_settings s ON s.id=h.settings_id
+                        WHERE h.transport='mqtt'
+                    )""")
+            con.execute("INSERT OR IGNORE INTO operation_totals(transport) VALUES ('dry_run')")
             con.execute("INSERT OR IGNORE INTO operation(id, state, updated_at) VALUES (1, 'stopped', ?)", (now(),))
             columns = {row["name"] for row in con.execute("PRAGMA table_info(operation)")}
             if "window_end_ms" not in columns:
@@ -299,6 +318,10 @@ class Registry:
         data["settings"] = json.loads(data["settings"]) if data["settings"] else None
         return data
 
+    def operation_totals(self) -> dict:
+        with self.connect() as con:
+            return {row["transport"]: dict(row) for row in con.execute("SELECT * FROM operation_totals")}
+
     def update_operation(self, **fields):
         allowed = {"state", "settings", "virtual_checkpoint_ms", "window_end_ms", "reset_start_ms", "last_stop", "stop_reason", "error", "session_started_at"}
         if set(fields) - allowed:
@@ -325,6 +348,8 @@ class Registry:
                 last_stop=NULL, stop_reason=NULL, error=NULL, session_started_at=NULL,
                 reset_start_ms=?, updated_at=? WHERE id=1""", (start_ms, stamp))
             con.execute("UPDATE meta SET value=? WHERE key='history_since'", (stamp,))
+            con.execute("""UPDATE operation_totals SET generated=0, confirmed=0, trips=0, microtrips=0,
+                legacy_trips=0, legacy_microtrips=0, legacy_excluded=0""")
             self.event(con, "operation_reset", {"start_ms": start_ms, "excluded": excluded})
 
     def wire_identity(self, row):
@@ -512,13 +537,16 @@ class Registry:
                        JOIN vehicle_state s ON s.id=json_extract(p.value, '$[0]') WHERE s.trip IS NOT NULL
                        ON CONFLICT(id) DO UPDATE SET confirmed_ts=excluded.confirmed_ts""", (pairs,))
 
-    def save_checkpoint(self, virtual_ms: int, progress: dict, state: str | None = None):
+    def save_checkpoint(self, virtual_ms: int, progress: dict, state: str | None = None, *, totals=None):
         """가상시각과 차량별 확인 지점을 한 트랜잭션에 보관한다."""
         stamp = now()
         with self.connect() as con:
             self._upsert_progress(con, progress)
             con.execute("UPDATE operation SET virtual_checkpoint_ms=?, state=COALESCE(?,state), updated_at=? WHERE id=1",
                         (virtual_ms, state, stamp))
+            if totals is not None:
+                con.execute("""UPDATE operation_totals SET generated=?, confirmed=?, trips=?, microtrips=?
+                    WHERE transport=?""", totals)
 
     def save_trip_end(self, vehicle, last_end_ms, final: dict):
         """종료 Trip 확인(MQTT는 PUBACK, 송신 없는 생성은 생성 완료) 뒤 기록한다."""

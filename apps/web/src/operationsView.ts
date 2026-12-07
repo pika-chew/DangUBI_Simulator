@@ -13,6 +13,8 @@ export type StatusCount={label:string;count:number};
 export type RegistrySummary={active:number;max_active:number;status:Record<string,StatusCount>;
   patterns:Record<string,{count:number;percent:number}>;anomaly_eligible:number;serial_remaining:number;
   pseudonym_provider:string;provider_allows_real_transport:boolean;send_identity?:"pseudonym"|"synthetic_raw";target:RegisterInput|null};
+export type OperationTotals={generated:number;confirmed:number;trips:number;microtrips:number;
+  legacy_trips:number;legacy_microtrips:number;legacy_excluded:number};
 export type OperationStatus={state:"stopped"|"running"|"pausing"|"paused"|"stopping";running:boolean;settings:OperationSettings|null;last_stop:null|"graceful"|"abnormal";
   stop_reason:string|null;error:string|null;virtual_checkpoint_ms:number|null;window_end_ms?:number|null;reset_start_ms?:number|null;session_started_at:string|null;
   live:{state?:string;stopping?:boolean;stop_reason?:string|null;recovering?:boolean;vehicles?:number;virtual_anchor_ms?:number;virtual_now_ms?:number;
@@ -20,6 +22,7 @@ export type OperationStatus={state:"stopped"|"running"|"pausing"|"paused"|"stopp
     mqtt?:Record<string,number|null>;result?:{processed_messages:number;confirmed_messages:number;trip_count:number;microtrip_count:number;
       recovered_trips:number;payload_bytes:number;simulation_time_ms:number;samples:{vehicle_alias:string;client_id:string;topic:string;message:string}[]}};
   registry:RegistrySummary;recovery?:{trips:number;settings:OperationSettings|null}|null;
+  totals?:Record<OperationSettings["transport"],OperationTotals>;
   pending_settings?:{state:"waiting"|"starting"|"blocked";changed:string[];reason:string|null;requested_at:string;settings:OperationSettings}|null};
 
 export const defaultOperationSettings:OperationSettings={transport:"dry_run",schedule_version:currentOperationSchedule,interval_ms:2000,client_count:500,duration_cap_days:7,vehicle_count:null,

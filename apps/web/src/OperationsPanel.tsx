@@ -79,6 +79,8 @@ export function OperationsPanel({onActivity,renderMessages}:{onActivity:(text:st
   const changes=running&&status?.settings?recoveryDiff(settings,{...defaultOperationSettings,schedule_version:legacyOperationSchedule,...status.settings}):[];
   const focusNow=status?.live?.focus??null;
   const live=status?.live?.result;
+  const totals=status?.totals?.[status?.settings?.transport??settings.transport];
+  const recoveredCount=totals?totals.legacy_trips+totals.legacy_microtrips:0;
   const pending=registry?.status.pending_pseudonym?.count??0;
   const holds=page?.vehicles.filter(v=>selected.includes(v.id)&&v.status==="cleanup_hold").map(v=>v.id)??[];
   const num=(value:number,set:(n:number)=>void,min:number,max:number,step=1)=><input type="number" min={min} max={max} step={step} value={value} onChange={e=>set(Number(e.target.value))}/>;
@@ -135,6 +137,12 @@ export function OperationsPanel({onActivity,renderMessages}:{onActivity:(text:st
         {running&&<div><span>지금 운행 중</span><b>{(status?.live?.driving_now??0).toLocaleString()}대</b></div>}
         {running&&status?.live?.memory&&<div><span>메모리 <InfoHint label="메모리" text="제어 서버와 생성 Worker의 실제 사용 메모리 합계입니다. 5초마다 갱신합니다. 경고선을 넘으면 운영 기록에 남깁니다. 컨테이너 메모리 한도가 더 작으면 상한을 그에 맞춰 줄입니다." range={`상한 ${gib(status.live.memory.limit_bytes)}${status.live.memory.limit_source==="container"?"(컨테이너 한도 기준)":""} · 경고 ${gib(status.live.memory.warn_bytes)}`}/></span><b>{gib(status.live.memory.rss_bytes)}</b></div>}
       </div>
+      {totals&&<section className="context-note" aria-label="운영 누적">
+        <b>운영 누적 · {(status?.settings?.transport??settings.transport)==="mqtt"?"MQTT":"송신 없는 생성"}</b>
+        <p>생성 {(totals.generated+recoveredCount).toLocaleString()}건 · 확인 {(totals.confirmed+recoveredCount).toLocaleString()}건 · Trip {(totals.trips+totals.legacy_trips).toLocaleString()}건 · Microtrip {(totals.microtrips+totals.legacy_microtrips).toLocaleString()}건</p>
+        <p className="note">위 카드는 이번 실행 집계입니다. 누적은 약 5초마다 저장합니다.</p>
+        {(recoveredCount>0||totals.legacy_excluded>0)&&<p className="note">이전 완료 운행에서 복원한 {recoveredCount.toLocaleString()}건을 포함합니다. 이전 생성·확인 기록은 완료 운행 기준 추정입니다.{totals.legacy_excluded>0?` 복원에서 빠진 이전 운행 ${totals.legacy_excluded.toLocaleString()}건.`:""}</p>}
+      </section>}
       {focusNow&&<p className="context-note" role="status">집중 시간대 {focusNow.start}~{focusNow.end} · 목표 {focusNow.target_percent}% · 계획(구간 평균) {focusNow.window_planned_percent}% · 계획(현재 10분) {focusNow.planned_percent.toFixed(1)}% · <b>실제 운행 {focusNow.actual_percent}%</b> <InfoHint label="집중 시간대 비교" text="계획은 날짜별로 고정된 조정 일정의 동시 운행 비율, 실제 운행은 지금 운행 중인 차량 비율입니다. 생성·확인(PUBACK)은 위 지표를 봅니다."/></p>}
       {status?.live?.memory?.warning&&<p className="context-note" role="alert">메모리 경고 · {gib(status.live.memory.rss_bytes)} 사용 중(경고선 {gib(status.live.memory.warn_bytes)}, 상한 {gib(status.live.memory.limit_bytes)}). 운영 차량 수나 생성 Worker 수를 줄이거나 집중 시간대 목표를 낮추세요.</p>}
       {status?.live?.mqtt&&<p className="note">MQTT · 접속 {status.live.mqtt.connected_clients??0} · 현재 연결 {status.live.mqtt.active_clients??0} · 발행 {status.live.mqtt.publish_attempts??0} · PUBACK {status.live.mqtt.puback_count??0} · 미확인 {status.live.mqtt.unconfirmed_messages??0}</p>}

@@ -343,3 +343,28 @@ def test_reset_operation_clears_progress_and_preserves_roster(tmp_path, vault_on
         i: wire_identities[i] for i in (1, 4)
     }
     assert reg.register(1, SETTINGS)["first_id"] == 5
+
+
+def test_operation_totals_restore_completed_history_once_and_keep_new_counts(tmp_path):
+    reg = make(tmp_path)
+    reg.register(1, SETTINGS)
+    reg.ensure_start_day(1, "2026-12-07")
+    trip = {"key": "completed", "a": 1000, "b": 6500, "profile": "urban", "initial": {},
+            "settings": {"transport": "mqtt", "interval_ms": 2000}}
+    reg.save_trip_start(1, trip)
+    reg.save_trip_end(1, 6500, {})
+    reg.save_trip_start(1, {**trip, "key": "interrupted", "a": 7000, "b": 9000})
+    with reg.connect() as con:
+        con.execute("DROP TABLE operation_totals")  # 이전 이미지의 DB 구조
+
+    reg = make(tmp_path)
+    restored = reg.operation_totals()["mqtt"]
+    assert (restored["legacy_trips"], restored["legacy_microtrips"], restored["legacy_excluded"]) == (1, 3, 1)
+    reg.save_checkpoint(8000, {}, totals=(4, 3, 1, 3, "mqtt"))
+    reg.save_checkpoint(8100, {}, totals=(4, 4, 1, 3, "mqtt"))
+    reg = make(tmp_path)
+    totals = reg.operation_totals()
+    assert totals["mqtt"] == {**restored, "generated": 4, "confirmed": 4, "trips": 1, "microtrips": 3}
+    assert totals["dry_run"]["generated"] == 0
+    reg.reset_operation(10000)
+    assert all(value == 0 for key, value in reg.operation_totals()["mqtt"].items() if key != "transport")
