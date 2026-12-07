@@ -1,5 +1,6 @@
 """전체 조건으로 차량 명부와 일정을 배정한다. 실차 통계가 아닌 개발 모델."""
 from datetime import datetime, timedelta
+from functools import lru_cache
 import hashlib
 import math
 import random
@@ -8,9 +9,15 @@ from typing import Literal
 from pydantic import field_validator, Field, model_validator
 from services.control.schedule import Strict, Measurement, ScheduleRequest, KST, instant, plan
 from services.control.journey_schedule import varied_day
+from services.control.natural_schedule import DAY_MS, day_bounds, raw_day
 from services.control.operating import TRIAL_VEHICLES
 from services.control.schedule_obd import ScheduledOBDRequest, generate, key_for
-from services.control.traffic_focus import TrafficFocus, adjust, calibrate, days_between
+from services.control.traffic_focus import TrafficFocus, active_windows, adjust, calibrate, days_between, midnight_ms
+
+
+NATURAL_FLEET_VERSION = "fleet-plan-5"
+BOUNDED_VERSIONS = ("fleet-plan-3", "fleet-plan-4", NATURAL_FLEET_VERSION)
+FOCUS_VERSIONS = ("fleet-plan-4", NATURAL_FLEET_VERSION)
 
 
 class PatternMix(Strict):
@@ -41,7 +48,7 @@ class RoadMix(Strict):
 class FleetRequest(Strict):
     include_em: bool = True
     execution_profile: Literal["small_test", "operations"] = "small_test"
-    fleet_version: Literal["fleet-plan-1", "fleet-plan-2", "fleet-plan-3", "fleet-plan-4"] = "fleet-plan-1"
+    fleet_version: Literal["fleet-plan-1", "fleet-plan-2", "fleet-plan-3", "fleet-plan-4", "fleet-plan-5"] = "fleet-plan-1"
     vehicle_count: int = Field(default=20, ge=1, le=25000)
     measurement: Measurement
     seed: int = Field(default=42, ge=-2147483648, le=2147483647)
@@ -66,18 +73,18 @@ class FleetRequest(Strict):
         self.include_em = True
         if self.execution_profile=="small_test" and self.vehicle_count>TRIAL_VEHICLES:
             raise ValueError(f"시험 실행은 최대 {TRIAL_VEHICLES:,}대입니다.")
-        if self.traffic_focus is not None and (self.fleet_version != "fleet-plan-4" or self.execution_profile != "small_test"):
-            raise ValueError("운행 집중 시간대는 새 시험 실행 일정(fleet-plan-4)에서만 사용할 수 있습니다.")
-        if self.fleet_version == "fleet-plan-4":
+        if self.traffic_focus is not None and (self.fleet_version not in FOCUS_VERSIONS or self.execution_profile != "small_test"):
+            raise ValueError("운행 집중 시간대는 fleet-plan-4 이상 시험 실행 일정에서 사용할 수 있습니다.")
+        if self.fleet_version in FOCUS_VERSIONS:
             if self.vehicle_variation_percent is not None:
                 raise ValueError("새 배정은 차량 간 운행 시간 편차를 사용하지 않습니다. 해당 항목을 제거하세요.")
         else:
             self.vehicle_variation_percent = 20 if self.vehicle_variation_percent is None else self.vehicle_variation_percent
-        if self.fleet_version in ("fleet-plan-3", "fleet-plan-4"):
+        if self.fleet_version in BOUNDED_VERSIONS:
             if self.daily_driving_minutes is not None:
                 raise ValueError("새 시간 범위 배정에는 하루 목표 시간을 사용하지 않습니다. 최소·최대 운행 시간을 지정하세요.")
             self.trip_min_minutes = 3 if self.trip_min_minutes is None else self.trip_min_minutes
-            self.trip_max_minutes = (120 if self.fleet_version == "fleet-plan-4" else 90) if self.trip_max_minutes is None else self.trip_max_minutes
+            self.trip_max_minutes = (120 if self.fleet_version in FOCUS_VERSIONS else 90) if self.trip_max_minutes is None else self.trip_max_minutes
             if self.trip_min_minutes > self.trip_max_minutes:
                 raise ValueError("최소 운행 시간은 최대 운행 시간 이하여야 합니다.")
             return self
@@ -99,7 +106,8 @@ class FleetOBDRequest(Strict):
 
 
 def rng(req, *parts):
-    value = "|".join(map(str, (req.fleet_version, req.seed, *parts)))
+    version = "fleet-plan-4" if req.fleet_version == NATURAL_FLEET_VERSION else req.fleet_version
+    value = "|".join(map(str, (version, req.seed, *parts)))
     return random.Random(int.from_bytes(hashlib.sha256(value.encode()).digest(), "big"))
 
 
@@ -135,7 +143,7 @@ def allocation(req):
         if req.fleet_version=="fleet-plan-2":
             personal=rng(req,"commute-length",vehicle)
             result[vehicle]["commute_minutes"]=max(5,min(105,result[vehicle]["daily_target_minutes"]/2*personal.lognormvariate(-.18,.55)))
-        if req.fleet_version in ("fleet-plan-3", "fleet-plan-4"):
+        if req.fleet_version in BOUNDED_VERSIONS:
             del result[vehicle]["daily_target_minutes"]
             personal=rng(req,"commute-length",vehicle)
             low, high=req.trip_min_minutes,req.trip_max_minutes
@@ -157,7 +165,10 @@ def focus_rng(req, vehicle, day):
 
 
 def base_day(req, vehicle, fixed, day):
-    """집중 조정 전 하루 운행 [(시작ms, 종료ms, 도로)] (fleet-plan-4)."""
+    """집중 조정에 쓸 하루 운행. 새 배정은 자정 인접 운행도 제약에 포함한다."""
+    if req.fleet_version == NATURAL_FLEET_VERSION:
+        raw = lambda d: _natural_raw(req, vehicle, fixed, d)
+        return day_bounds(day, raw, req.trip_max_minutes, focus=bool(active_windows(req.traffic_focus, day)))
     trips = []
     for trip in iter_vehicle_days(req, vehicle, fixed, only=day, focus=False):
         trips.append((instant(trip["start"]), instant(trip["end"]), trip["road_profile"]))
@@ -175,7 +186,7 @@ def focus_report(req, day):
         vehicles = [(base_day(req, v, fixed, day), focus_rng(req, v, day)) for v, fixed in assigned.items()]
         if len(_FOCUS_CACHE) > 256:
             _FOCUS_CACHE.clear()
-        _FOCUS_CACHE[key] = calibrate(vehicles, req.traffic_focus, day)
+        _FOCUS_CACHE[key] = calibrate(vehicles, req.traffic_focus, day, keep_day_boundaries=req.fleet_version == NATURAL_FLEET_VERSION)
     return _FOCUS_CACHE[key]
 
 
@@ -189,6 +200,9 @@ def focus_summary(req):
 
 
 def iter_vehicle_days(req, vehicle, fixed, only=None, focus=True):
+    if req.fleet_version == NATURAL_FLEET_VERSION:
+        yield from _natural_days(req, vehicle, fixed, only, focus)
+        return
     if focus and req.traffic_focus is not None and only is None:
         first, last = context_days(req)
         for day in days_between(first, last):
@@ -242,6 +256,41 @@ def iter_vehicle_days(req, vehicle, fixed, only=None, focus=True):
                 raise ValueError("일정 문맥을 포함한 운행은 1970~2100년 범위여야 합니다.")
             yield {"start": departure.isoformat(), "end": arrival.isoformat(), "road_profile": fixed["road_profile"]}
             start += duration + (gaps[i] if i < len(gaps) else 0)
+
+
+def _natural_raw(req, vehicle, fixed, day):
+    def base(on_day, probability):
+        if rng(req, vehicle, on_day.isoformat(), "off").random() < req.day_off_probability:
+            return []
+        weekend = on_day.weekday() >= 5
+        if weekend and rng(req, vehicle, on_day.isoformat(), "weekend").random() >= probability:
+            return []
+        kind = "flexible" if weekend else fixed["pattern"]
+        daily = rng(req, vehicle, on_day.isoformat(), "day")
+        return [(instant(t["start"]), instant(t["end"]), t["road_profile"])
+                for t in varied_day(req, on_day, fixed, daily, kind, KST)]
+
+    fixed = {**fixed, "trip_min_minutes": req.trip_min_minutes, "trip_max_minutes": req.trip_max_minutes}
+    return raw_day(req.seed, vehicle, fixed, day, req, base)
+
+
+def _natural_days(req, vehicle, fixed, only, focus):
+    @lru_cache(maxsize=3)
+    def raw(day):
+        return _natural_raw(req, vehicle, fixed, day)
+
+    first, last = (only, only) if only is not None else context_days(req)
+    for day in days_between(first, last):
+        has_focus = focus and bool(active_windows(req.traffic_focus, day))
+        trips = day_bounds(day, raw, req.trip_max_minutes, focus=has_focus)
+        midnight = midnight_ms(day)
+        if has_focus:
+            ps = {int(k): v for k, v in focus_report(req, day)["ps"].items()}
+            trips = adjust(trips, req.traffic_focus, day, ps, focus_rng(req, vehicle, day), keep_day_boundaries=True)
+        for a, b, road in trips:
+            if midnight <= a < midnight + DAY_MS:
+                yield {"start": datetime.fromtimestamp(a / 1000, KST).isoformat(),
+                       "end": datetime.fromtimestamp(b / 1000, KST).isoformat(), "road_profile": road}
 
 
 def selected_schedule(req, vehicles):

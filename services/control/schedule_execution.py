@@ -7,7 +7,7 @@ from services.control.generation_pool import GenerationPool
 from services.control.bounded_schedule import BoundedSchedule
 from services.control.schedule_publisher import SchedulePublisher
 from services.control.message_codec import with_vehicle_id
-from services.control.vault_identity import topic_vehicle_id, vehicle_id_value
+from services.control.vault_identity import topic_vehicle_id
 
 
 TRANSMISSION_QUEUE_MESSAGES = 1000  # 시험 실행 송신 대기 기본값(이전 100). 빠른 전송·재접속 뒤 따라잡기에서 일하는 Client를 늘린다.
@@ -194,7 +194,8 @@ def execute(manager, job, data, worker, timeout):
         if mqtt:
             if synthetic:raise MQTTFailure("시험용 Trip은 외부 전송할 수 없습니다.")
             encoded=data["validate_message"](message)
-            if alias:encoded=with_vehicle_id(wire_id(vehicle),encoded)
+            if alias:
+                encoded=with_vehicle_id(wire_id(vehicle),encoded,published=time.time_ns()//1_000_000)
             outbound = encoded if encoded is not None else message
             if not publisher.enqueue("publish",gate,vehicle_id=wire_id(vehicle),message=outbound):return
             if checkpoint is not None:
@@ -204,13 +205,13 @@ def execute(manager, job, data, worker, timeout):
         due=due_offset(timestamp)
         sequences[vehicle]=sequences.get(vehicle,0)+1
         result["processed_messages"]+=1
-        shown={"vehicleId":vehicle_id_value(wire_id(vehicle)),**message} if alias else message
-        result["payload_bytes"]+=encoded.size if encoded is not None else len(json.dumps(shown,separators=(",",":"),ensure_ascii=False).encode())
+        result["payload_bytes"]+=encoded.size if encoded is not None else len(json.dumps(message,separators=(",",":"),ensure_ascii=False).encode())
         result["trip_count" if message["ty"]==3 else "microtrip_count"]+=1
         result["simulation_time_ms"]=int(due)
         if data["realtime"]:
             result["schedule_delay_ms"]=max(result["schedule_delay_ms"],int(active_ms(time.monotonic())-due))
         if len(result["samples"])<10:
+            shown=json.loads(encoded.text) if encoded is not None else message
             result["samples"].append(dict(vehicle_id=vehicle,vin=data.get("vehicle_vins", {}).get(vehicle),client_id=data["client_by_vehicle"][vehicle],topic=f"{data["mqtt"]["topic_prefix"]}/{job.id}/{topic_vehicle_id(wire_id(vehicle))}/obd" if mqtt else "",sequence=sequences[vehicle],message=shown,synthetic_trip=synthetic))
 
     try:

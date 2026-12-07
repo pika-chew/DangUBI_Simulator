@@ -13,7 +13,7 @@ func streamPayload(c streamCommand, trace bool) ([]byte, float64, float64, float
 	return streamPayloadFor(c, trace, "")
 }
 
-// identity가 있으면 상시 운영 본문 {vehicleId, ty, ts, pld}를 요구한다.
+// identity가 있으면 차량 전송 본문을 요구한다. published는 이전 본문과의 호환을 위해 선택으로 읽는다.
 // vehicleId는 맨 앞이어야 하고 발행에서 전달한 본문 규격의 식별자와 같아야 한다.
 func streamPayloadFor(c streamCommand, trace bool, identity string) ([]byte, float64, float64, float64, error) {
 	fail := func() ([]byte, float64, float64, float64, error) {
@@ -69,6 +69,11 @@ func streamPayloadFor(c streamCommand, trace bool, identity string) ([]byte, flo
 			if decoder.Decode(&ty) != nil || (ty != 3 && ty != 4) {
 				return fail()
 			}
+		case "published":
+			var stamp int64
+			if identity == "" || !seen["ty"] || len(seen) != 3 || decoder.Decode(&stamp) != nil || stamp <= 0 {
+				return fail()
+			}
 		case "ts":
 			var number *float64
 			if decoder.Decode(&number) != nil || number == nil {
@@ -96,7 +101,10 @@ func streamPayloadFor(c streamCommand, trace bool, identity string) ([]byte, flo
 		}
 	}
 	end, err := decoder.Token()
-	if err != nil || end != json.Delim('}') || len(seen) != fields {
+	if seen["published"] {
+		fields++
+	}
+	if err != nil || end != json.Delim('}') || len(seen) != fields || !seen["ty"] || !seen["ts"] || !seen["pld"] {
 		return fail()
 	}
 	if decoder.Decode(new(any)) != io.EOF {

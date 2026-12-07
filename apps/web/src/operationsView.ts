@@ -1,6 +1,9 @@
 /** 상시 운영 화면의 입력 확인·표시 문구. 서버 검사(operation_plan.OperationSettings, RegisterVehicles)와 같은 범위를 쓴다. */
 import {focusIssues,type TrafficFocus} from "./trafficFocus.ts";
+export const legacyOperationSchedule="operations-plan-1";
+export const currentOperationSchedule="operations-plan-2";
 export type OperationSettings={transport:"dry_run"|"mqtt";interval_ms:number;client_count:number;duration_cap_days:number;
+  schedule_version?:typeof legacyOperationSchedule|typeof currentOperationSchedule;
   vehicle_count:number|null;
   daily_variation_percent:number;departure_jitter_minutes:number;day_off_probability:number;weekend_activity_probability:number;
   anomaly_events_per_hour:number;anomaly_intensity:"low"|"medium"|"high";generation_workers:number;traffic_focus?:TrafficFocus|null};
@@ -19,7 +22,7 @@ export type OperationStatus={state:"stopped"|"running"|"pausing"|"paused"|"stopp
   registry:RegistrySummary;recovery?:{trips:number;settings:OperationSettings|null}|null;
   pending_settings?:{state:"waiting"|"starting"|"blocked";changed:string[];reason:string|null;requested_at:string;settings:OperationSettings}|null};
 
-export const defaultOperationSettings:OperationSettings={transport:"dry_run",interval_ms:2000,client_count:500,duration_cap_days:7,vehicle_count:null,
+export const defaultOperationSettings:OperationSettings={transport:"dry_run",schedule_version:currentOperationSchedule,interval_ms:2000,client_count:500,duration_cap_days:7,vehicle_count:null,
   daily_variation_percent:25,departure_jitter_minutes:30,day_off_probability:.2,weekend_activity_probability:.5,
   anomaly_events_per_hour:2,anomaly_intensity:"medium",generation_workers:1,traffic_focus:null};
 export const defaultRegister:RegisterInput={count:100,pattern_mix:{commute:60,daytime:20,flexible:20},
@@ -97,10 +100,11 @@ export function dayRange(fromDay:string,toDay:string):{from:number;to:number}|nu
 export const settingLabels:Record<keyof OperationSettings,string>={transport:"전송 방식",interval_ms:"Microtrip 주기",client_count:"Client 수",
   duration_cap_days:"가상 운영 기간",vehicle_count:"운영 차량 수",daily_variation_percent:"날짜별 편차",departure_jitter_minutes:"출발 편차",
   day_off_probability:"하루 미운행 확률",weekend_activity_probability:"주말 운행 참여 확률",anomaly_events_per_hour:"이상 이벤트 후보 빈도",
-  anomaly_intensity:"이상 이벤트 강도",generation_workers:"생성 Worker",traffic_focus:"운행 집중 시간대"};
+  anomaly_intensity:"이상 이벤트 강도",generation_workers:"생성 Worker",traffic_focus:"운행 집중 시간대",schedule_version:"운행 일정 방식"};
 
 /** 복구 대기 운행의 당시 설정과 현재 입력이 다른 항목(화면 이름). 서버 operation_runtime.settings_diff와 같은 기준. */
 export function recoveryDiff(current:OperationSettings,saved:OperationSettings|null):string[] {
   if(!saved)return [];
-  return (Object.keys(settingLabels) as (keyof OperationSettings)[]).filter(k=>JSON.stringify(current[k]??null)!==JSON.stringify(saved[k]??null)).map(k=>settingLabels[k]);
+  const value=(settings:OperationSettings,k:keyof OperationSettings)=>settings[k]??(k==="schedule_version"?legacyOperationSchedule:null);
+  return (Object.keys(settingLabels) as (keyof OperationSettings)[]).filter(k=>JSON.stringify(value(current,k))!==JSON.stringify(value(saved,k))).map(k=>settingLabels[k]);
 }

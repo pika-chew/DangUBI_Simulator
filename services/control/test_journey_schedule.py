@@ -84,10 +84,16 @@ def test_bounded_journeys_obey_trip_limits_parking_and_replay_at_extremes():
             for trip in trips:
                 length=(instant(trip.end)-instant(trip.start))/60000
                 assert low<=length<=high
-                assert trip.start[:10]==trip.end[:10] or trip.end[11:19]=="00:00:00"
                 lengths.append(length)
         if high-low>20:
             assert len(set(lengths))>20
+
+
+def test_legacy_bounded_journeys_still_end_within_the_departure_day():
+    schedule, _ = expand(bounded_request(fleet_version="fleet-plan-4"))
+    for vehicle in schedule.vehicles:
+        for trip in vehicle.trips:
+            assert trip.start[:10] == trip.end[:10] or trip.end[11:19] == "00:00:00"
 
 
 def test_bounded_rejects_daily_target_and_reversed_limits():

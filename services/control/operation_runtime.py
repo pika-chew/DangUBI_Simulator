@@ -24,7 +24,7 @@ from services.control.generation_session import GenerationFailure
 from services.control.memory_budget import memory_limit_info, total_rss, warn_bytes
 from services.control.message_codec import with_vehicle_id
 from services.control.mqtt_bridge import MQTTBridge, MQTTFailure, mqtt_destination
-from services.control.operation_plan import (MAX_OPERATION_VEHICLES, MIN_PARKING_MS, FocusPlanner, OperationSettings, day_of,
+from services.control.operation_plan import (MAX_OPERATION_VEHICLES, MIN_PARKING_MS, PLAN_VERSION, FocusPlanner, OperationSettings, day_of,
                                              day_trips, trip_row, upcoming, vehicle_key)
 from services.control.traffic_focus import window_at
 from services.control.registry import Registry
@@ -47,12 +47,12 @@ SETTING_LABELS = {"transport": "전송 방식", "interval_ms": "Microtrip 주기
                   "vehicle_count": "운영 차량 수", "daily_variation_percent": "날짜별 편차", "departure_jitter_minutes": "출발 편차",
                   "day_off_probability": "하루 미운행 확률", "weekend_activity_probability": "주말 운행 참여 확률",
                   "anomaly_events_per_hour": "이상 이벤트 후보 빈도", "anomaly_intensity": "이상 이벤트 강도", "generation_workers": "생성 Worker",
-                  "traffic_focus": "운행 집중 시간대"}
+                  "traffic_focus": "운행 집중 시간대", "schedule_version": "운행 일정 방식"}
 
 
 def settings_diff(saved: dict, requested: dict) -> list[str]:
     """복구 운행의 당시 설정과 요청 설정이 다른 항목(화면 이름)."""
-    full = {"vehicle_count": None, **saved}
+    full = {"vehicle_count": None, "schedule_version": PLAN_VERSION, **saved}
     return [SETTING_LABELS.get(k, k) for k in requested if full.get(k) != requested[k]]
 
 
@@ -255,7 +255,7 @@ class OperationController:
             return None
         op = op or self.registry.operation()
         saved = snapshots[0]["trip"].get("settings", op["settings"])
-        return {"trips": len(snapshots), "settings": {"vehicle_count": None, **saved} if saved else None}
+        return {"trips": len(snapshots), "settings": {"vehicle_count": None, "schedule_version": PLAN_VERSION, **saved} if saved else None}
 
     def status(self):
         op = self.registry.operation()
@@ -755,7 +755,8 @@ class OperationController:
             else:
                 vs["active_key"] = row["trip_key"]
                 result["microtrip_count"] += 1
-            wire = with_vehicle_id(vs["alias"], self.validate_message(message))
+            body = self.validate_message(message)
+            wire = with_vehicle_id(vs["alias"], body, published=time.time_ns()//1_000_000 if mqtt_mode else None)
             result["processed_messages"] += 1
             result["payload_bytes"] += wire.size
             if len(result["samples"]) < 10:

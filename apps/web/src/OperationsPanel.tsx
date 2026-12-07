@@ -4,7 +4,7 @@ import {api,type Message} from "./SimulationTools";
 import {OperationVehicleView} from "./OperationVehicleView";
 import {FocusEditor,FocusReportView} from "./FocusEditor";
 import type {FocusReport} from "./trafficFocus";
-import {defaultOperationSettings,defaultRegister,eventLabels,formatKST,kstDay,operationState,patternLabels,recoveryDiff,registerIssues,settingIssues,stopExplanation,
+import {currentOperationSchedule,defaultOperationSettings,defaultRegister,eventLabels,formatKST,kstDay,legacyOperationSchedule,operationState,patternLabels,recoveryDiff,registerIssues,settingIssues,stopExplanation,
   type OperationSettings,type OperationStatus,type RegisterInput} from "./operationsView";
 
 type Vehicle={id:number;vin?:string|null;vin_masked:string;pseudonym:string|null;status:string;status_label:string;pattern:string;anomaly_eligible:boolean;registered_at:string};
@@ -40,7 +40,16 @@ export function OperationsPanel({onActivity,renderMessages}:{onActivity:(text:st
   const reload=useCallback(async()=>{try{await Promise.all([loadStatus(),loadVehicles(),loadEvents()]);}catch(e){setError(e instanceof Error?e.message:"상시 운영 조회 실패");}},[loadStatus,loadVehicles,loadEvents]);
 
   useEffect(()=>{void reload();},[reload]);
-  useEffect(()=>{if(!settingsLoaded&&status){if(status.settings)setSettings({...defaultOperationSettings,...status.settings});setSettingsLoaded(true);}},[status,settingsLoaded]);
+  useEffect(()=>{
+    if(!status)return;
+    if(!settingsLoaded){
+      if(status.settings)setSettings({...defaultOperationSettings,...status.settings,
+        schedule_version:status.running?status.settings.schedule_version??legacyOperationSchedule:currentOperationSchedule});
+      setSettingsLoaded(true);
+    }
+    if(!status.running&&!status.recovery)
+      setSettings(value=>value.schedule_version===currentOperationSchedule?value:{...value,schedule_version:currentOperationSchedule});
+  },[status,settingsLoaded]);
   useEffect(()=>{
     if(!status?.running)return;
     const timer=setInterval(()=>{void loadStatus().then(s=>{if(!s.running)void reload();}).catch(()=>{});},2000);
@@ -67,7 +76,7 @@ export function OperationsPanel({onActivity,renderMessages}:{onActivity:(text:st
   const change=status?.pending_settings??null;
   const waiting=change?.state==="waiting"||change?.state==="starting";
   const canReset=!!status&&!running&&status.state==="stopped"&&!waiting;
-  const changes=running&&status?.settings?recoveryDiff(settings,{...defaultOperationSettings,...status.settings}):[];
+  const changes=running&&status?.settings?recoveryDiff(settings,{...defaultOperationSettings,schedule_version:legacyOperationSchedule,...status.settings}):[];
   const focusNow=status?.live?.focus??null;
   const live=status?.live?.result;
   const pending=registry?.status.pending_pseudonym?.count??0;
@@ -112,7 +121,7 @@ export function OperationsPanel({onActivity,renderMessages}:{onActivity:(text:st
       {recovery&&<div className="context-note" role="status"><b>복구 대기 운행 {recovery.trips.toLocaleString()}건</b>
         <p>비정상 종료(강제 중단·오류·서버 종료) 때 보내던 운행입니다. 운영을 시작하면 확인된 메시지 다음부터 먼저 이어 보내며, 그 운행을 만든 당시 설정으로만 시작할 수 있습니다.</p>
         {!recovery.settings?<p>당시 설정 기록이 없어 이어 보낼 수 없습니다.</p>
-          :recoveryIssues.length?<p>현재 입력이 당시 설정과 다릅니다: {recoveryIssues.join(", ")}. <button disabled={busy} onClick={()=>{setSettings({...defaultOperationSettings,...recovery.settings!});setConfirmMqtt(false);}}>당시 설정 불러오기</button></p>
+          :recoveryIssues.length?<p>현재 입력이 당시 설정과 다릅니다: {recoveryIssues.join(", ")}. <button disabled={busy} onClick={()=>{setSettings({...defaultOperationSettings,schedule_version:legacyOperationSchedule,...recovery.settings!});setConfirmMqtt(false);}}>당시 설정 불러오기</button></p>
           :<p>현재 입력이 당시 설정과 같습니다. 복구가 끝난 뒤 다음 시작부터 설정을 바꿀 수 있습니다.</p>}</div>}
       {status?.window_end_ms!=null&&<p className="note">가상 운영 종료 예정 · {formatKST(status.window_end_ms)} KST</p>}
       {status?.reset_start_ms!=null&&<p className="context-note">다음 운영 시작일 · {kstDay(status.reset_start_ms)} KST</p>}

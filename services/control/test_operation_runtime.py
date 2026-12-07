@@ -352,6 +352,7 @@ def test_mqtt_uses_fixed_operation_topic_client_and_identity(tmp_path, fixture_p
     assert set(report["topics"]) == {f"{profile['topic_prefix']}/ops-main/{topic_vehicle_id(alias)}/obd"}
     assert set(report["client_ids"]) == {"sim-ops-main-c001"}
     assert all(m["vehicleId"] == vehicle_id_value(alias) for m in report["messages"])
+    assert all(type(m["published"]) is int and abs(time.time()*1000-m["published"]) < 30000 for m in report["messages"])
     with sqlite3.connect(reg.path) as con:
         raw = con.execute("SELECT vin FROM vehicles").fetchone()[0]
     if identity_mode == "raw":
@@ -640,7 +641,7 @@ def test_raw_vin_mqtt_pause_resume_end_trip_and_history_identity(tmp_path, fixtu
     assert report["received"] == ops.live["result"]["confirmed_messages"]  # 발행 = PUBACK 확인
     assert set(report["topics"]) == {f"{profile['topic_prefix']}/ops-main/{raw}/obd"}
     assert all(m["vehicleId"] == raw for m in report["messages"])  # 보고서는 Go map이라 키가 정렬되어 순서는 아래 실제 본문으로 확인
-    assert ops.live["result"]["samples"] and all(list(json.loads(s["message"])) == ["vehicleId", "ty", "ts", "pld"] for s in ops.live["result"]["samples"])
+    assert ops.live["result"]["samples"] and all(list(json.loads(s["message"])) == ["vehicleId", "ty", "published", "ts", "pld"] for s in ops.live["result"]["samples"])
     trip = reg.history_trip(1, row["trip_key"])
     assert trip["vehicleId"] == raw and trip["identity_recorded"]
     page = regenerate(trip, WORKER, None, None, 0, 100)

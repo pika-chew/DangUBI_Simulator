@@ -1,5 +1,5 @@
 import {InfoHint} from "./InfoHint";
-import {defaultFleet,profileGuide,trialMaxDays} from "./fleetSettings";
+import {currentFleetVersion,defaultFleet,profileGuide,trialMaxDays} from "./fleetSettings";
 import {FocusEditor} from "./FocusEditor";
 import type {TrafficFocus} from "./trafficFocus";
 export {defaultFleet} from "./fleetSettings";
@@ -7,7 +7,7 @@ type Mix = { commute: number; daytime: number; flexible: number };
 export type FleetConfig = {
   include_em?: boolean;
   execution_profile?: "small_test" | "operations";
-  fleet_version: "fleet-plan-1" | "fleet-plan-2" | "fleet-plan-3" | "fleet-plan-4";
+  fleet_version: "fleet-plan-1" | "fleet-plan-2" | "fleet-plan-3" | "fleet-plan-4" | "fleet-plan-5";
   vehicle_count: number;
   measurement: { start: string; end: string; timezone: "Asia/Seoul" };
   interval_ms: number;
@@ -42,6 +42,7 @@ const units:Partial<Record<keyof FleetConfig,string>>={vehicle_count:"대",trip_
 export function FleetControls({ value: v, onChange, disabled }: { value: FleetConfig; onChange: (next: FleetConfig) => void; disabled: boolean }) {
   const profile=v.execution_profile??"small_test";
   const guide=profileGuide[profile];
+  const supportsFocus=v.fleet_version==="fleet-plan-4" || v.fleet_version===currentFleetVersion;
   const patch = (p: Partial<FleetConfig>) => onChange({ ...v, ...p });
   const numeric = (key: keyof FleetConfig, title: string, min: number, max: number, hint?: string, step = 1) => <label key={key}>
     <span className="label-line">{title} <Help label={title} text={hint??"값을 높이면 적용량이 늘어납니다."} range={min.toLocaleString("ko-KR")+"~"+max.toLocaleString("ko-KR")+(units[key]??" · 정수")} /></span>
@@ -49,7 +50,7 @@ export function FleetControls({ value: v, onChange, disabled }: { value: FleetCo
   </label>;
   const preset = Object.entries(presets).find(([, m]) => JSON.stringify(m) === JSON.stringify(v.pattern_mix))?.[0] ?? "custom";
   return <fieldset disabled={disabled} className="schedule-fieldset fleet-settings">
-    {v.fleet_version!=="fleet-plan-4" && <p className="context-note">이전 시간 배정의 기록입니다. ‘설정 복사’를 하면 현재 최소·최대 시간 배정 방식으로 새 일정을 작성합니다. 원본은 보존합니다.</p>}
+    {v.fleet_version!==currentFleetVersion && <p className="context-note">이전 운행 일정입니다. ‘설정 복사’로 현재 방식의 새 일정을 작성할 수 있습니다.</p>}
     <div className="fields">
       {profile==="operations"
         ?<div className="context-note legacy-profile"><b>이전 운영 프로필 기록입니다.</b> 운영 프로필은 상시 운영 탭으로 이전되었습니다. 시험 실행은 최대 1,000대·{trialMaxDays}일을 지원합니다.<button type="button" onClick={()=>onChange(defaultFleet("small_test",Date.parse(v.measurement.start)))}>시험 조건으로 바꾸기</button></div>
@@ -64,7 +65,7 @@ export function FleetControls({ value: v, onChange, disabled }: { value: FleetCo
         <option value="flexible">비정기 중심 · 20% / 30% / 50%</option>
         {preset === "custom" && <option value="custom" disabled>고급 설정의 사용자 비율</option>}
       </select></label>
-      {(v.fleet_version==="fleet-plan-3" || v.fleet_version==="fleet-plan-4") ? <>
+      {(v.fleet_version==="fleet-plan-3" || supportsFocus) ? <>
         {numeric("trip_min_minutes", "최소 운행 시간 (분/회)", 2, 240, "한 번의 운행이 지속될 최소 시간입니다. 최대 운행 시간 이하로 정합니다.")}
         {numeric("trip_max_minutes", "최대 운행 시간 (분/회)", 2, 240, "한 번의 운행이 지속될 최대 시간입니다. 최소 운행 시간 이상으로 정합니다.")}
       </> : numeric("daily_driving_minutes", "이전 운행일 하루 목표 시간 (분)", 10, 480, "이전 방식의 하루 운행 목표입니다. 새 일정은 최소·최대 시간을 사용합니다.")}
@@ -76,7 +77,7 @@ export function FleetControls({ value: v, onChange, disabled }: { value: FleetCo
     </div>
     <details className="schedule-advanced"><summary>고급 전체 조건 · 패턴·주말·도로·재현</summary>
       <div className="fields">
-        {v.fleet_version!=="fleet-plan-4" && numeric("vehicle_variation_percent", "차량 간 운행 시간 편차 (±%)", 0, 50, "이전 방식의 차량 간 운행 시간 차이입니다. 높이면 차량마다 차이가 커집니다.")}
+        {!supportsFocus && numeric("vehicle_variation_percent", "차량 간 운행 시간 편차 (±%)", 0, 50, "이전 방식의 차량 간 운행 시간 차이입니다. 높이면 차량마다 차이가 커집니다.")}
       {numeric("daily_variation_percent", "같은 차량의 날짜별 편차 (±%)", 0, 50, "같은 차량의 날짜별 운행 시간 차이입니다. 높이면 차이가 커지며 최소·최대 시간은 유지합니다.")}
         {numeric("departure_jitter_minutes", "날짜별 출발 편차 (±분)", 0, 120, "날짜마다 첫 출발을 앞뒤로 바꿉니다. 높이면 출발 시각이 더 넓게 퍼집니다.")}
         <label><span className="label-line">주말 운행 참여 확률 (%) <Help label="주말 운행 참여 확률" text="주말을 운행 후보일로 정할 확률입니다. 이후 하루 미운행 확률도 적용합니다." range="0~100%" /></span><input aria-label="주말 운행 참여 확률 (%)" type="number" min="0" max="100" value={v.weekend_activity_probability * 100} onChange={e => patch({ weekend_activity_probability: Number(e.target.value) / 100 })} /></label>
@@ -87,7 +88,7 @@ export function FleetControls({ value: v, onChange, disabled }: { value: FleetCo
       <p className="note">생활패턴 비율과 도로 배정 비중은 각각 합계100%로 지정합니다. 생활패턴은 정수 차량 수로 배정하고 도로 비중은 차량별 도로 성격을 추첨하는 가중치입니다. 다양한 생활 운행에서는 짧은 용무·운행 길이에 맞게 개별 도로 성격도 달라질 수 있습니다. 실제 경로·목적지·전국 교통을 수입한 모델은 아닙니다.</p>
     </details>
     <p className="note">운행 시간은 1회 기준 · 최소 주차30분.</p>
-    {v.fleet_version==="fleet-plan-4"&&profile!=="operations"&&<details className="schedule-advanced" open={!!v.traffic_focus}><summary>운행 집중 시간대</summary>
+    {supportsFocus&&profile!=="operations"&&<details className="schedule-advanced" open={!!v.traffic_focus}><summary>운행 집중 시간대</summary>
       <FocusEditor value={v.traffic_focus} onChange={next=>onChange({...v,traffic_focus:next??undefined})} disabled={disabled}/>
       <p className="note">기본 전송·빠른 전송 모두 같은 조정 일정을 씁니다. 결과는 일정 기록 후 차량 데이터 화면에서 날짜별로 확인합니다.</p></details>}
   </fieldset>;

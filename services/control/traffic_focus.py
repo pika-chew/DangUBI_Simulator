@@ -95,7 +95,7 @@ def _overlaps(a, b, w0, w1):
     return a < w1 and b > w0
 
 
-def apply_window(trips, window, w0, w1, p, rng_for: RngFor, index, other_windows, locked):
+def apply_window(trips, window, w0, w1, p, rng_for: RngFor, index, other_windows, locked, *, keep_day_boundaries=False):
     """한 시간대에 대해 차량 하루 운행을 조정한다. 바꾸지 않으면 같은 목록을 돌려준다."""
     if not trips or any(_overlaps(a, b, w0, w1) for a, b, _ in trips):
         return trips
@@ -105,7 +105,8 @@ def apply_window(trips, window, w0, w1, p, rng_for: RngFor, index, other_windows
     base = midnight_ms(datetime.fromtimestamp(w0 / 1000, KST).date())
     lower, upper = base + DAY_START_MINUTE * 60000, base + 1440 * 60000
     center = (w0 + w1) / 2
-    order = sorted(range(len(trips)), key=lambda i: (abs((trips[i][0] + trips[i][1]) / 2 - center), i))
+    candidates = (i for i, (a, b, _) in enumerate(trips) if not keep_day_boundaries or lower <= a < b <= upper)
+    order = sorted(candidates, key=lambda i: (abs((trips[i][0] + trips[i][1]) / 2 - center), i))
     for i in order[:CANDIDATE_TRIPS]:
         a, b, profile = trips[i]
         if (a, b) in locked or any(_overlaps(a, b, x0, x1) for x0, x1 in other_windows):
@@ -125,7 +126,7 @@ def apply_window(trips, window, w0, w1, p, rng_for: RngFor, index, other_windows
     return trips
 
 
-def adjust(trips, focus: TrafficFocus | None, day: date, ps: dict, rng_for: RngFor, upto: int | None = None):
+def adjust(trips, focus: TrafficFocus | None, day: date, ps: dict, rng_for: RngFor, upto: int | None = None, *, keep_day_boundaries=False):
     """하루 운행에 시간대 조정을 순서대로 적용한다(upto: 그 번호 전 시간대까지만)."""
     windows = active_windows(focus, day)
     if not windows or not trips:
@@ -137,28 +138,33 @@ def adjust(trips, focus: TrafficFocus | None, day: date, ps: dict, rng_for: RngF
         if upto is not None and index >= upto:
             break
         others = [s for s in spans if s != (w0, w1)]
-        current = apply_window(current, window, w0, w1, ps.get(index, 0.0), rng_for, index, others, locked)
+        current = apply_window(current, window, w0, w1, ps.get(index, 0.0), rng_for, index, others, locked,
+                               keep_day_boundaries=keep_day_boundaries)
     return current
 
 
-def calibrate(vehicles: list, focus: TrafficFocus, day: date) -> dict:
+def calibrate(vehicles: list, focus: TrafficFocus, day: date, *, keep_day_boundaries=False) -> dict:
     """vehicles: [(기본 하루 운행, rng_for)] — 운영 차량 전체(미운행 차량 포함).
     시간대별 p와 달성 보고, 10분 단위 기본/조정 동시 운행 비율을 낸다."""
     count = max(1, len(vehicles))
     windows = active_windows(focus, day)
+    midnight = midnight_ms(day)
+    day_end = midnight + 86_400_000
     ps: dict[int, float] = {}
     reports = []
     for index, window, w0, w1 in windows:
         others = [(x0, x1) for i, _, x0, x1 in windows if i != index]
         gains, base_sum, active, infeasible = [], 0.0, 0, 0
         for trips, rng_for in vehicles:
-            before = adjust(trips, focus, day, ps, rng_for, upto=index)
+            before = adjust(trips, focus, day, ps, rng_for, upto=index, keep_day_boundaries=keep_day_boundaries)
             c0 = coverage(before, w0, w1)
             base_sum += c0
-            if before:
+            has_trip = any(_overlaps(a, b, midnight, day_end) for a, b, _ in before) if keep_day_boundaries else bool(before)
+            if has_trip:
                 active += 1
-            if before and c0 == 0:
-                after = apply_window(before, window, w0, w1, 1.0, rng_for, index, others, set())
+            if has_trip and c0 == 0:
+                after = apply_window(before, window, w0, w1, 1.0, rng_for, index, others, set(),
+                                     keep_day_boundaries=keep_day_boundaries)
                 gain = coverage(after, w0, w1)
                 if gain > 0:
                     gains.append((rng_for("pick", index).random(), gain))
@@ -196,16 +202,17 @@ def calibrate(vehicles: list, focus: TrafficFocus, day: date) -> dict:
                         "active_vehicle_percent": round(active / count * 100, 1), "probability": p,
                         "within_tolerance": abs(achieved - target) * 100 <= TOLERANCE_PERCENT, "reasons": reasons})
     return {"version": FOCUS_VERSION, "date": day.isoformat(), "vehicles": len(vehicles), "ps": {str(k): v for k, v in ps.items()},
-            "windows": reports, "bins": bins(vehicles, focus, day, ps)}
+            "windows": reports, "bins": bins(vehicles, focus, day, ps, keep_day_boundaries=keep_day_boundaries)}
 
 
-def bins(vehicles, focus, day, ps) -> dict:
+def bins(vehicles, focus, day, ps, *, keep_day_boundaries=False) -> dict:
     """하루 10분 단위(144칸) 평균 동시 운행 비율(%) — 기본과 조정."""
     base = midnight_ms(day)
     n = 1440 // 10
     totals = {"baseline": [0.0] * n, "adjusted": [0.0] * n}
     for trips, rng_for in vehicles:
-        for key, plan in (("baseline", trips), ("adjusted", adjust(trips, focus, day, ps, rng_for))):
+        focused = adjust(trips, focus, day, ps, rng_for, keep_day_boundaries=keep_day_boundaries)
+        for key, plan in (("baseline", trips), ("adjusted", focused)):
             for a, b, _ in plan:
                 first, last = max(0, (a - base) // BIN_MS), min(n - 1, (b - 1 - base) // BIN_MS)
                 for k in range(int(first), int(last) + 1):

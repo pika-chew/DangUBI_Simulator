@@ -3,7 +3,7 @@ from datetime import datetime, timedelta
 
 
 def varied_day(req, day, fixed, daily, kind, kst):
-    bounded=req.fleet_version in ("fleet-plan-3", "fleet-plan-4")
+    bounded=req.fleet_version in ("fleet-plan-3", "fleet-plan-4", "fleet-plan-5")
     scale=1 if bounded else fixed["daily_target_minutes"]/60
     lower,upper=(req.trip_min_minutes,req.trip_max_minutes) if bounded else (2,120)
     day_factor=daily.uniform(1-req.daily_variation_percent/100,1+req.daily_variation_percent/100)

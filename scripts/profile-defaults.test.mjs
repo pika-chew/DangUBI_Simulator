@@ -5,7 +5,7 @@ import {defaultFleet,profileExecutionDefaults,profileGuide} from "../apps/web/sr
 const now=Date.parse("2026-11-20T10:00:00+09:00");
 test("operating generation defaults preserve the previous complete set of values",()=>{
   const actual=defaultFleet("operations",now);
-  assert.deepEqual(actual,{execution_profile:"operations",fleet_version:"fleet-plan-4",vehicle_count:20,
+  assert.deepEqual(actual,{execution_profile:"operations",fleet_version:"fleet-plan-5",vehicle_count:20,
     measurement:{start:"2026-11-20T00:00:00+09:00",end:"2026-11-23T00:00:00+09:00",timezone:"Asia/Seoul"},
     interval_ms:2000,seed:42,trip_min_minutes:3,trip_max_minutes:120,daily_variation_percent:25,
     departure_jitter_minutes:30,day_off_probability:0.2,weekend_activity_probability:0.5,
@@ -15,6 +15,7 @@ test("operating generation defaults preserve the previous complete set of values
 test("trial defaults observe a full KST day with variable daily driving",()=>{
   const f=defaultFleet("small_test",now);
   const duration=Date.parse(f.measurement.end)-Date.parse(f.measurement.start);
+  assert.equal(f.fleet_version,"fleet-plan-5");
   assert.equal(f.measurement.start,"2026-11-20T00:00:00+09:00");
   assert.equal(f.measurement.end,"2026-11-21T00:00:00+09:00");
   assert.equal(duration,86400000);

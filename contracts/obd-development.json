@@ -376,6 +376,7 @@
       "order": [
         "vehicleId",
         "ty",
+        "published",
         "ts",
         "pld"
       ],
@@ -383,6 +384,11 @@
         "type": "string",
         "pattern": "^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$",
         "title": "Vault 발급 가명 VIN의 Base64 값"
+      },
+      "published": {
+        "type": "integer",
+        "minimum": 1,
+        "title": "송신용 JSON을 만든 실제 시각(Unix epoch 밀리초)"
       },
       "topic": "{topic_prefix}/ops-main/{topic_vehicle_id}/obd",
       "client_id": "sim-ops-main-cNNN"
@@ -393,6 +399,7 @@
       "order": [
         "vehicleId",
         "ty",
+        "published",
         "ts",
         "pld"
       ],
@@ -400,6 +407,11 @@
         "type": "string",
         "pattern": "^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$",
         "title": "Vault 발급 가명 VIN의 Base64 값"
+      },
+      "published": {
+        "type": "integer",
+        "minimum": 1,
+        "title": "송신용 JSON을 만든 실제 시각(Unix epoch 밀리초)"
       },
       "topic": "{topic_prefix}/{run_id}/{topic_vehicle_id}/obd",
       "client_id": "sim-{run_id}-cNNN"

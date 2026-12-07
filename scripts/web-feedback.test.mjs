@@ -27,7 +27,7 @@ test("schedule Worker settings never select the single journey trace",()=>{
 test("copied older settings use current time allocation without changing original",()=>{
   const original={fleet_version:"fleet-plan-1",daily_driving_minutes:120,vehicle_variation_percent:20,vehicle_count:3};
   const current=currentFleet(original);
-  assert.equal(current.fleet_version,"fleet-plan-4");
+  assert.equal(current.fleet_version,"fleet-plan-5");
   assert.equal(current.trip_min_minutes,3);assert.equal(current.trip_max_minutes,120);
   assert.equal(current.daily_driving_minutes,undefined);assert.equal(current.vehicle_variation_percent,undefined);
   assert.equal(original.daily_driving_minutes,120);assert.equal(original.fleet_version,"fleet-plan-1");

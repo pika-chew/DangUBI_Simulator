@@ -11,16 +11,19 @@ from datetime import date, datetime, timedelta
 import hashlib
 import random
 from types import SimpleNamespace
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 import json
 
 from services.control.journey_schedule import varied_day
+from services.control.natural_schedule import DAY_MS, day_bounds, raw_day
 from services.control.schedule import KST
-from services.control.traffic_focus import FOCUS_VERSION, TrafficFocus, adjust, calibrate
+from services.control.traffic_focus import FOCUS_VERSION, TrafficFocus, active_windows, adjust, calibrate, midnight_ms
 
 PLAN_VERSION = "operations-plan-1"
+NATURAL_PLAN_VERSION = "operations-plan-2"
 MAX_OPERATION_VEHICLES = 20_000
 MIN_PARKING_MS = 1800000
 IDLE_DAY_LIMIT = 60
@@ -30,6 +33,7 @@ class OperationSettings(BaseModel):
     """운영 시작 전에 정하고 세션 동안 고정한다. 다음 시작부터 바꿀 수 있다."""
     model_config = ConfigDict(extra="forbid")
     transport: str = Field(default="dry_run", pattern="^(dry_run|mqtt)$")
+    schedule_version: Literal["operations-plan-1", "operations-plan-2"] = PLAN_VERSION
     interval_ms: int = Field(default=2000, ge=1000, le=60000)
     client_count: int = Field(default=500, ge=1, le=25000)
     duration_cap_days: int = Field(default=7, ge=1, le=30)
@@ -85,17 +89,35 @@ def focus_rng(seed, vehicle: str, day: date):
 def day_trips(settings: OperationSettings, seed, vehicle: str, fixed: dict, day: date, planner=None):
     """하루치 운행 (시작ms, 종료ms, 도로). 미운행·주말 참여는 기존 배정과 같은 방식이다.
     planner가 있으면 운행 집중 시간대 조정을 적용한다."""
-    base = base_day_trips(settings, seed, vehicle, fixed, day)
-    if planner is None or settings.traffic_focus is None:
-        return base
-    return adjust(base, settings.traffic_focus, day, planner.ps(day), focus_rng(seed, vehicle, day))
+    if planner is None or not active_windows(settings.traffic_focus, day):
+        return base_day_trips(settings, seed, vehicle, fixed, day)
+    natural = settings.schedule_version == NATURAL_PLAN_VERSION
+    base = base_day_trips(settings, seed, vehicle, fixed, day, focus=natural)
+    result = adjust(base, settings.traffic_focus, day, planner.ps(day), focus_rng(seed, vehicle, day),
+                    keep_day_boundaries=natural)
+    if natural:
+        a = midnight_ms(day)
+        return [trip for trip in result if a <= trip[0] < a + DAY_MS]
+    return result
 
 
-def base_day_trips(settings: OperationSettings, seed, vehicle: str, fixed: dict, day: date):
+def base_day_trips(settings: OperationSettings, seed, vehicle: str, fixed: dict, day: date, *, focus=False):
+    if settings.schedule_version == NATURAL_PLAN_VERSION:
+        def base(on_day, probability):
+            return _legacy_day(settings, seed, vehicle, fixed, on_day, probability)
+
+        def raw(on_day):
+            return raw_day(seed, vehicle, fixed, on_day, settings, base)
+
+        return day_bounds(day, raw, fixed["trip_max_minutes"], focus=focus)
+    return _legacy_day(settings, seed, vehicle, fixed, day, settings.weekend_activity_probability)
+
+
+def _legacy_day(settings, seed, vehicle, fixed, day, weekend_probability):
     if rng(seed, vehicle, day.isoformat(), "off").random() < settings.day_off_probability:
         return []
     weekend = day.isoweekday() >= 6
-    if weekend and rng(seed, vehicle, day.isoformat(), "weekend").random() >= settings.weekend_activity_probability:
+    if weekend and rng(seed, vehicle, day.isoformat(), "weekend").random() >= weekend_probability:
         return []
     req = SimpleNamespace(fleet_version="fleet-plan-4", trip_min_minutes=fixed["trip_min_minutes"],
                           trip_max_minutes=fixed["trip_max_minutes"], daily_variation_percent=settings.daily_variation_percent,
@@ -134,7 +156,7 @@ def upcoming(settings: OperationSettings, seed, vehicle_id: int, fixed: dict, st
 def focus_digest(settings: OperationSettings) -> str:
     """날짜별 집중 결과를 고정 저장할 때의 설정 지문(하루 배정에 영향을 주는 항목만)."""
     keys = ("daily_variation_percent", "departure_jitter_minutes", "day_off_probability", "weekend_activity_probability")
-    data = {"version": FOCUS_VERSION, "plan": PLAN_VERSION, "focus": settings.traffic_focus.model_dump() if settings.traffic_focus else None,
+    data = {"version": FOCUS_VERSION, "plan": settings.schedule_version, "focus": settings.traffic_focus.model_dump() if settings.traffic_focus else None,
             **{k: getattr(settings, k) for k in keys}}
     return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
@@ -159,9 +181,10 @@ class FocusPlanner:
         if key not in self.cache:
             saved = self.store.focus_day(key, self.digest) if self.store else None
             if saved is None:
-                vehicles = [(base_day_trips(self.settings, self.seed, vehicle_key(v), fixed, day), focus_rng(self.seed, vehicle_key(v), day))
+                natural = self.settings.schedule_version == NATURAL_PLAN_VERSION
+                vehicles = [(base_day_trips(self.settings, self.seed, vehicle_key(v), fixed, day, focus=natural), focus_rng(self.seed, vehicle_key(v), day))
                             for v, fixed in sorted(self.fleet.items())]
-                saved = calibrate(vehicles, self.settings.traffic_focus, day)
+                saved = calibrate(vehicles, self.settings.traffic_focus, day, keep_day_boundaries=natural)
                 if save and self.store:
                     saved = self.store.save_focus_day(key, self.digest, saved)
             self.cache[key] = saved

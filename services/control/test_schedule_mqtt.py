@@ -164,9 +164,10 @@ def test_schedule_mqtt_mapping_lifetimes_and_payload(mqtt_client,mode,lifetime,w
         expected.extend((m["ts"],row["vehicle_id"],m) for m in output["messages"]+[output["trip"]])
     # 본문에서 Vault 접두어만 제거하고 토픽의 차량 구간을 인코딩한다.
     vins=trial_vins(v["vehicle_id"] for v in source["vehicles"])
-    actual=[(s["message"]["ts"],s["vehicle_id"],{k:v for k,v in s["message"].items() if k!="vehicleId"}) for s in r["samples"]]
+    actual=[(s["message"]["ts"],s["vehicle_id"],{k:v for k,v in s["message"].items() if k not in ("vehicleId", "published")}) for s in r["samples"]]
     assert actual==sorted(expected,key=lambda x:(x[0],x[1]))
     assert all(list(s["message"])[0]=="vehicleId" and s["message"]["vehicleId"]==vehicle_id_value(mock_identity(s["vin"])) and s["vin"]==vins[s["vehicle_id"]] for s in r["samples"])
+    assert all(list(s["message"])[:3]==["vehicleId","ty","published"] and abs(time.time()*1000-s["message"]["published"])<30000 for s in r["samples"])
     assert all(s["topic"]==f'sim-test/{run_id}/{topic_vehicle_id(mock_identity(s["vin"]))}/obd' for s in r["samples"])
     assert "cert_file" not in json.dumps(run) and str(profile) not in json.dumps(run)
     assert client.get("/api/workspace/records/"+plan["key"]).json()==plan
@@ -249,7 +250,7 @@ def test_trial_fast_and_basic_send_identical_payloads(mqtt_client):
     assert fast_result["transmission_goal"]["status"] == "not_applicable"
     report = broker_report(profile)
     messages = {
-        run_id: [m for topic, m in zip(report["topics"], report["messages"])
+        run_id: [{k:v for k,v in m.items() if k!="published"} for topic, m in zip(report["topics"], report["messages"])
                  if f"/{run_id}/" in topic]
         for run_id in (basic, fast)
     }
@@ -324,7 +325,7 @@ def test_schedule_mqtt_slow_client_does_not_block_other_and_global_pacing(mqtt_c
         received=[m for topic,m in zip(report["topics"],report["messages"]) if topic.endswith(f"/{topic_vehicle_id(mock_identity(vin))}/obd")]
         assert len(received)==6 and [m["ty"] for m in received]==[4]*5+[3]
         assert [m["ts"] for m in received]==sorted(m["ts"] for m in received)
-        assert all(set(m)=={"vehicleId","ty","ts","pld"} and m["vehicleId"]==vehicle_id_value(mock_identity(vin)) for m in received)
+        assert all(set(m)=={"vehicleId","ty","published","ts","pld"} and m["vehicleId"]==vehicle_id_value(mock_identity(vin)) for m in received)
 
 
 @pytest.mark.parametrize("mqtt_client",["no_ack"],indirect=True)
@@ -491,7 +492,7 @@ def test_schedule_mqtt_automatic_fleet_window_preserves_microtrip_only(mqtt_clie
     assert r["trip_count"]==0 and all(s["message"]["ty"]==4 for s in r["samples"])
     assert r["generation_session"]["worker_count"]==4
     report=broker_report(profile)
-    assert all(m["ty"]==4 and set(m)=={"vehicleId","ty","ts","pld"} for m in report["messages"])
+    assert all(m["ty"]==4 and set(m)=={"vehicleId","ty","published","ts","pld"} for m in report["messages"])
     assert {t.split("/")[-2] for t in report["topics"]}=={topic_vehicle_id("vault:v1:"+m["vehicleId"]) for m in report["messages"]}
 
 
