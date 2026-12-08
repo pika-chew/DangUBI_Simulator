@@ -1026,6 +1026,18 @@ def operations_remove(body: RemoveVehicles):
     return registry().request_removal(body.ids)
 
 
+@app.post("/api/operations/vehicles/reinstate")
+@app.post("/api/operations/vehicles/delete")
+def operations_manage_excluded(body: RemoveVehicles, request: Request):
+    delete = request.url.path.endswith("/delete")
+    if delete and not body.confirm:
+        raise HTTPException(409, detail="선택한 차량을 영구 삭제하려면 확인이 필요합니다.")
+    try:
+        return {"changed": operation().manage_excluded(body.ids, delete=delete)}
+    except (RegistryError, RuntimeError) as error:
+        raise HTTPException(409, detail=str(error)) from error
+
+
 @app.get("/api/operations/vehicles/lookup")
 def operations_vehicle_lookup(q: str = Query(min_length=1, max_length=128)):
     vehicle=registry().find_vehicle(q)

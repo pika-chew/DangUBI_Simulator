@@ -333,6 +333,12 @@ class OperationController:
             self.pending = None
             self.live = {}
 
+    def manage_excluded(self, ids: list[int], *, delete: bool) -> int:
+        with self.lock:
+            if self.running() or (self.pending and self.pending["state"] in ("waiting", "starting")):
+                raise RuntimeError("상시 운영을 중지하고 자동 재시작 대기를 정리한 뒤 변경하세요.")
+            return self.registry.manage_excluded(ids, delete=delete)
+
     def start(self, settings: OperationSettings, mqtt=None, from_restart=False):
         with self.lock:
             if self.running():
@@ -453,6 +459,7 @@ class OperationController:
                 generator.remember(row)
                 # 복구 운행은 이미 수신 측에 일부가 갔으므로 정상 중단 때도 끝까지 보낸다.
                 vs["active_key"] = row["trip_key"]
+                vs["active_end_ms"] = row["end_ms"]
                 result["recovered_trips"] += 1
                 result["duplicate_risk_trips"] += 1
                 recovery = (info["id"], trip["key"], info["confirmed_ts"])
@@ -592,6 +599,11 @@ class OperationController:
                 if vs["active_key"] is None:
                     retire_now(vehicle, discards)
             registry.discard_trip_starts(discards)
+            active_ends = [vs["active_end_ms"] for vs in vstates.values() if vs["active_key"] is not None]
+            live["driving_now"] = len(active_ends)
+            live["stop_trip_end_ms"] = max(active_ends, default=None)
+            remaining = live["stop_trip_end_ms"] - virtual_now() if active_ends else 0
+            live["stop_estimate_ms"] = int(time.time() * 1000) + remaining if remaining > 0 else None
             restart["flag"] = True
 
         def poll_registry():
@@ -655,6 +667,10 @@ class OperationController:
             live["virtual_now_ms"] = current
             sample_memory()
             live["driving_now"] = sum(1 for vs in vstates.values() if vs["active_key"] and not vs.get("removed"))
+            if live["stopping"]:
+                end = live["stop_trip_end_ms"]
+                live["stop_estimate_ms"] = (int(time.time() * 1000) + end - current
+                                            if live["driving_now"] and end is not None and end > current else None)
             live["focus"] = None
             if settings.traffic_focus is not None:
                 today = day_of(current)
@@ -760,6 +776,7 @@ class OperationController:
                 result["trip_count"] += 1
             else:
                 vs["active_key"] = row["trip_key"]
+                vs["active_end_ms"] = row["end_ms"]
                 result["microtrip_count"] += 1
             body = self.validate_message(message)
             wire = with_vehicle_id(vs["alias"], body, published=time.time_ns()//1_000_000 if mqtt_mode else None)

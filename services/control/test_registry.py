@@ -368,3 +368,29 @@ def test_operation_totals_restore_completed_history_once_and_keep_new_counts(tmp
     assert totals["dry_run"]["generated"] == 0
     reg.reset_operation(10000)
     assert all(value == 0 for key, value in reg.operation_totals()["mqtt"].items() if key != "transport")
+
+
+def test_excluded_vehicle_reinstate_and_safe_delete(tmp_path):
+    reg = make(tmp_path)
+    reg.register(2, SETTINGS)
+    original = reg.vehicles()["vehicles"][0]
+    reg.ensure_start_day(1, "2026-12-07")
+    reg.save_trip_start(1, {"key": "k1", "a": 1000, "b": 8000, "profile": "urban", "initial": {},
+                            "settings": {"transport": "dry_run", "interval_ms": 2000}})
+    reg.save_trip_end(1, 8000, {})
+    reg.request_removal([1, 2])
+    reg.update_operation(state="running")
+    with pytest.raises(RegistryError, match="중지"):
+        reg.manage_excluded([2], delete=True)
+    reg.update_operation(state="stopped")
+
+    with pytest.raises(RegistryError, match="운행 이력"):
+        reg.manage_excluded([2, 1], delete=True)
+    assert reg.vehicles("removed")["total"] == 2
+    assert reg.manage_excluded([1], delete=False) == 1
+    restored = reg.vehicles("ready")["vehicles"][0]
+    assert (restored["id"], restored["vin"], restored["pseudonym"]) == (
+        original["id"], original["vin"], original["pseudonym"])
+    assert reg.history(1, 0, 10000)["total_trips"] == 1
+    assert reg.manage_excluded([2], delete=True) == 1
+    assert reg.register(1, SETTINGS)["first_id"] == 3

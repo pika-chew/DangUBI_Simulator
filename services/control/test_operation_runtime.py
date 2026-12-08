@@ -151,8 +151,11 @@ def test_recovery_then_graceful_stop_completes_trip(tmp_path):
     arm_recovery(reg, row)
     ops = controller(reg, clock=lambda: (row["end_ms"] - 5000) / 1000)
     ops.start(SETTINGS)
-    assert wait_for(lambda: state(reg)[0] is None)  # Trip 확인 → 운행 종료 기록
+    assert wait_for(lambda: ops.live.get("vehicles") == 1)
     ops.stop()
+    assert wait_for(lambda: ops.live.get("stop_estimate_ms") is not None)
+    assert ops.live["stop_trip_end_ms"] == row["end_ms"]
+    assert wait_for(lambda: state(reg)[0] is None)  # Trip 확인 → 운행 종료 기록
     assert ops.wait(20)
     trip, confirmed, last_end = state(reg)
     assert trip is None and confirmed is None and last_end == row["end_ms"]

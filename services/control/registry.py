@@ -584,6 +584,41 @@ class Registry:
                 changed[target] += 1
         return changed
 
+    def manage_excluded(self, ids: list[int], *, delete: bool) -> int:
+        """기존 VIN을 다시 사용하거나, 운행 이력이 없는 제외 차량을 삭제한다."""
+        unique = list(dict.fromkeys(ids))
+        with self.lock, self.connect() as con:
+            con.execute("BEGIN IMMEDIATE")
+            if con.execute("SELECT state FROM operation WHERE id=1").fetchone()[0] != "stopped":
+                raise RegistryError("상시 운영을 중지한 뒤 제외 차량을 변경하세요.")
+            if not delete and self.active_count(con) + len(unique) > self.max_active:
+                raise RegistryError("재편입하면 명부의 최대 차량 수를 초과합니다.")
+            stamp = now()
+            history_since = self.meta(con, "history_since")
+            for vehicle in unique:
+                row = con.execute("""SELECT status, pseudonym, vault_issued, registered_at,
+                    EXISTS(SELECT 1 FROM trip_history h WHERE h.vehicle_id=v.id) AS has_history,
+                    EXISTS(SELECT 1 FROM vehicle_state s WHERE s.id=v.id
+                           AND (s.trip IS NOT NULL OR s.last_end_ms IS NOT NULL)) AS has_progress,
+                    EXISTS(SELECT 1 FROM vehicle_progress p WHERE p.id=v.id) AS has_confirmation
+                    FROM vehicles v WHERE id=?""", (vehicle,)).fetchone()
+                if row is None or row["status"] != "removed":
+                    raise RegistryError(f"차량 {vehicle}은 제외 상태가 아닙니다.")
+                if delete:
+                    if row["has_history"] or row["has_progress"] or row["has_confirmation"] or row["registered_at"] < history_since:
+                        raise RegistryError(f"차량 {vehicle}의 운행 이력이 있거나 이전 이력을 확인할 수 없어 삭제할 수 없습니다.")
+                    con.execute("DELETE FROM vehicle_state WHERE id=?", (vehicle,))
+                    con.execute("DELETE FROM vehicles WHERE id=?", (vehicle,))
+                else:
+                    alias = row["pseudonym"]
+                    if self.vault_only and not row["vault_issued"]:
+                        alias = None
+                    status = "ready" if alias else "pending_pseudonym"
+                    con.execute("UPDATE vehicles SET status=?, pseudonym=?, status_at=? WHERE id=?",
+                                (status, alias, stamp, vehicle))
+            self.event(con, "vehicle_deleted" if delete else "vehicle_reinstated", {"count": len(unique)})
+        return len(unique)
+
     def active_count(self, con):
         return con.execute(f"SELECT COUNT(*) FROM vehicles WHERE status IN ({','.join('?'*len(ACTIVE))})", ACTIVE).fetchone()[0]
 

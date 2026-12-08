@@ -11,6 +11,14 @@ type Vehicle={id:number;vin?:string|null;vin_masked:string;pseudonym:string|null
 type VehiclePage={total:number;offset:number;limit:number;vehicles:Vehicle[]};
 type OperationEvent={id:number;at:string;kind:string;detail:Record<string,unknown>};
 const statusFilters:[string,string][]=[["","전체"],["pending_pseudonym","가명 대기"],["ready","대기"],["driving","운행"],["removing","정리 중"],["cleanup_hold","정리 보류"],["removed","제외"]];
+const filterNotes:Record<string,string>={
+  pending_pseudonym:"Vault 가명 VIN 발급이 필요한 차량입니다.",
+  ready:"운영에 편입할 수 있는 차량입니다.",
+  driving:"이번 운영에 편입된 차량입니다. 일정상 주차 중인 차량도 포함합니다.",
+  removing:"제외 요청을 받아 진행 중인 운행의 종료 확인을 기다리는 차량입니다.",
+  cleanup_hold:"마지막 운행을 마무리하지 못한 차량입니다. 재시도하거나 손실을 기록한 뒤 제외할 수 있습니다.",
+  removed:"운영에서 제외된 차량입니다. 상시 운영 중지 후 재편입하거나, 운행 이력이 없는 차량을 영구 삭제할 수 있습니다.",
+};
 
 /** 상시 운영: 차량 명부(VIN·가명 VIN)와 연속 운행·전송을 관리한다. */
 const gib=(bytes:number)=>`${(bytes/1024**3).toFixed(1)}GiB`;
@@ -83,6 +91,15 @@ export function OperationsPanel({onActivity,renderMessages}:{onActivity:(text:st
   const recoveredCount=totals?totals.legacy_trips+totals.legacy_microtrips:0;
   const pending=registry?.status.pending_pseudonym?.count??0;
   const holds=page?.vehicles.filter(v=>selected.includes(v.id)&&v.status==="cleanup_hold").map(v=>v.id)??[];
+  const excluded=filter==="removed"?page?.vehicles.filter(v=>selected.includes(v.id)&&v.status==="removed").map(v=>v.id)??[]:[];
+  function changeExcluded(remove:boolean) {
+    if(remove&&!window.confirm(`선택한 제외 차량 ${excluded.length}대를 영구 삭제하시겠습니까? 삭제 후 복구할 수 없습니다.`))return;
+    const label=remove?"차량 영구 삭제":"차량 재편입";
+    void act(label,async()=>{
+      await api(`/api/operations/vehicles/${remove?"delete":"reinstate"}`,{ids:excluded,confirm:remove});
+      setSelected([]);setOffset(0);
+    },`${label} · ${excluded.length.toLocaleString()}대`);
+  }
   const num=(value:number,set:(n:number)=>void,min:number,max:number,step=1)=><input type="number" min={min} max={max} step={step} value={value} onChange={e=>set(Number(e.target.value))}/>;
   const pct=(value:number,set:(n:number)=>void)=><input type="number" min={0} max={100} value={Math.round(value*100)} onChange={e=>set(Number(e.target.value)/100)}/>;
 
@@ -126,6 +143,13 @@ export function OperationsPanel({onActivity,renderMessages}:{onActivity:(text:st
           :recoveryIssues.length?<p>현재 입력이 당시 설정과 다릅니다: {recoveryIssues.join(", ")}. <button disabled={busy} onClick={()=>{setSettings({...defaultOperationSettings,schedule_version:legacyOperationSchedule,...recovery.settings!});setConfirmMqtt(false);}}>당시 설정 불러오기</button></p>
           :<p>현재 입력이 당시 설정과 같습니다. 복구가 끝난 뒤 다음 시작부터 설정을 바꿀 수 있습니다.</p>}</div>}
       {status?.window_end_ms!=null&&<p className="note">가상 운영 종료 예정 · {formatKST(status.window_end_ms)} KST</p>}
+      {running&&status?.live?.stopping&&<p className="context-note" role="status">
+        {status.live.stop_estimate_ms!=null
+          ?<>마지막 운행 종료 예상 · <b>{formatKST(status.live.stop_estimate_ms)} KST</b> · 남은 운행 {status.live.driving_now??0}대 · 이후 전송 확인 및 연결 정리</>
+          :(status.live.driving_now??0)>0
+            ?<>남은 운행 {status.live.driving_now}대 · 예정 운행 시각 이후의 전송 처리 대기 중</>
+            :"남은 운행 0대 · 마지막 확인 및 연결 정리 중"}
+      </p>}
       {status?.reset_start_ms!=null&&<p className="context-note">다음 운영 시작일 · {kstDay(status.reset_start_ms)} KST</p>}
       <div className="metric-grid">
         <div><span>운영 차량</span><b>{(status?.live?.vehicles??registry?.status.driving?.count??0).toLocaleString()}</b></div>
@@ -208,13 +232,18 @@ export function OperationsPanel({onActivity,renderMessages}:{onActivity:(text:st
 
     <section className="card"><div className="panel-heading"><h2>차량 목록</h2><InfoHint label="차량 목록" text="VIN(시뮬레이터 합성 VIN)은 17자리 전체를 표시합니다. 가명 VIN은 Vault에서 발급받은 값입니다."/></div>
       <div className="record-filters" role="group" aria-label="차량 상태">{statusFilters.map(([k,label])=><button key={k} aria-pressed={filter===k} onClick={()=>{setFilter(k);setOffset(0);setSelected([]);}}>{label}</button>)}</div>
+      {filterNotes[filter]&&<p className="note">{filterNotes[filter]}</p>}
       <div className="table-scroll"><table><thead><tr><th><span className="sr-only">선택</span></th><th>번호</th><th>VIN</th><th>가명 VIN</th><th>상태</th><th>생활패턴</th><th>이상 이벤트</th><th>등록</th><th><span className="sr-only">운행 조회</span></th></tr></thead>
-        <tbody>{page?.vehicles.map(v=><tr key={v.id}><td><input type="checkbox" aria-label={`차량 ${v.id} 선택`} disabled={v.status==="removed"} checked={selected.includes(v.id)} onChange={e=>setSelected(old=>e.target.checked?[...old,v.id]:old.filter(x=>x!==v.id))}/></td><td>{v.id}</td><td><code>{v.vin??v.vin_masked}</code></td><td><code>{v.pseudonym??"—"}</code></td><td>{v.status_label}</td><td>{patternLabels[v.pattern]??v.pattern}</td><td>{v.anomaly_eligible?"대상":"—"}</td><td>{formatKST(Date.parse(v.registered_at))}</td><td><button onClick={()=>setInspect({id:v.id,token:Date.now()})}>운행 조회</button></td></tr>)}</tbody></table>
+        <tbody>{page?.vehicles.map(v=><tr key={v.id}><td><input type="checkbox" aria-label={`차량 ${v.id} 선택`} disabled={v.status==="removed"&&(filter!=="removed"||!canReset)} checked={selected.includes(v.id)} onChange={e=>setSelected(old=>e.target.checked?[...old,v.id]:old.filter(x=>x!==v.id))}/></td><td>{v.id}</td><td><code>{v.vin??v.vin_masked}</code></td><td><code>{v.pseudonym??"—"}</code></td><td>{v.status_label}</td><td>{patternLabels[v.pattern]??v.pattern}</td><td>{v.anomaly_eligible?"대상":"—"}</td><td>{formatKST(Date.parse(v.registered_at))}</td><td><button onClick={()=>setInspect({id:v.id,token:Date.now()})}>운행 조회</button></td></tr>)}</tbody></table>
         {page&&!page.vehicles.length&&<p className="empty-state small">표시할 차량이 없습니다.</p>}</div>
       {page&&<div className="schedule-actions"><button disabled={offset===0} onClick={()=>setOffset(o=>Math.max(0,o-100))}>이전</button><span className="note">{page.total?`${offset+1}~${Math.min(page.total,offset+100)} / ${page.total.toLocaleString()}대`:"0대"}</span><button disabled={offset+100>=page.total} onClick={()=>setOffset(o=>o+100)}>다음</button></div>}
       <div className="schedule-actions">
-        {!confirmRemove?<button disabled={!selected.length||busy} onClick={()=>setConfirmRemove(true)}>선택 {selected.length}대 제외</button>
-          :<span className="confirm-inline">운행 중인 차량은 운행을 마치고 전송 확인 후 제외합니다. VIN 일련번호는 재사용하지 않습니다.<button onClick={()=>{setConfirmRemove(false);void act("차량 제외",()=>api("/api/operations/vehicles/remove",{ids:selected,confirm:true}),`차량 ${selected.length}대 제외 요청`).then(()=>setSelected([]));}}>제외 확인</button><button onClick={()=>setConfirmRemove(false)}>취소</button></span>}
+        {filter==="removed"&&<>
+          <button disabled={!canReset||!excluded.length||busy} onClick={()=>changeExcluded(false)}>선택 {excluded.length}대 재편입</button>
+          <button disabled={!canReset||!excluded.length||busy} onClick={()=>changeExcluded(true)}>선택 {excluded.length}대 영구 삭제</button>
+        </>}
+        {filter!=="removed"&&(!confirmRemove?<button disabled={!selected.length||busy} onClick={()=>setConfirmRemove(true)}>선택 {selected.length}대 제외</button>
+          :<span className="confirm-inline">운행 중인 차량은 운행을 마치고 전송 확인 후 제외합니다. VIN 일련번호는 재사용하지 않습니다.<button onClick={()=>{setConfirmRemove(false);void act("차량 제외",()=>api("/api/operations/vehicles/remove",{ids:selected,confirm:true}),`차량 ${selected.length}대 제외 요청`).then(()=>setSelected([]));}}>제외 확인</button><button onClick={()=>setConfirmRemove(false)}>취소</button></span>)}
         {holds.length>0&&<><button disabled={busy} onClick={()=>void act("보류 재시도",()=>api("/api/operations/vehicles/hold",{ids:holds,action:"retry"}),`정리 보류 ${holds.length}대 재시도 · 다음 운영 시작 때 마무리`)}>정리 보류 재시도</button>
           <button disabled={busy} onClick={()=>void act("손실 기록 후 제외",()=>api("/api/operations/vehicles/hold",{ids:holds,action:"drop"}),`정리 보류 ${holds.length}대 손실 기록 후 제외`)}>손실 기록 후 제외</button></>}
       </div>
