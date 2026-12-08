@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
@@ -71,10 +72,25 @@ func (p *MQTTProfile) validate() error {
 	if p.MaxClients < 1 || p.MaxClients > maxClients || p.MaxMessages < 1 || p.MaxMessages > maxMessages || p.MaxDurationSeconds < 1 || p.MaxDurationSeconds > maxSeconds || p.ConnectPerSecond < 1 || p.ConnectPerSecond > maxConnect || p.PublishPerSecond < 1 || p.PublishPerSecond > maxPublish || p.TimeoutMS < 100 || p.TimeoutMS > 5000 || p.ReconnectAttempts < 0 || p.ReconnectAttempts > 3 || p.RetryWindowSeconds < 0 || p.RetryWindowSeconds > 3600 {
 		return errors.New("소량 MQTT 시험의 연결·건수·시간·속도 상한을 확인하세요.")
 	}
-	if p.TopicPrefix == "" || len(p.TopicPrefix) > 80 || strings.ContainsAny(p.TopicPrefix, "+#\x00") || strings.HasPrefix(p.TopicPrefix, "$") || strings.Count(p.TopicPrefix, "/") > 3 || strings.HasSuffix(p.TopicPrefix, "/") {
+	if !validMQTTTopicPrefix(p.TopicPrefix) {
 		return errors.New("시험 토픽 접두어를 확인하세요.")
 	}
 	return nil
+}
+
+var iotRuleName = regexp.MustCompile(`^[A-Za-z0-9_]{1,128}$`)
+
+func validMQTTTopicPrefix(prefix string) bool {
+	if path, ingest := strings.CutPrefix(prefix, "$aws/rules/"); ingest {
+		rule, suffix, found := strings.Cut(path, "/")
+		if !found || !iotRuleName.MatchString(rule) || strings.HasPrefix(suffix, "/") || strings.Contains(suffix, "//") {
+			return false
+		}
+		prefix = suffix
+	}
+	// Basic Ingest의 예약 구간은 실제 토픽 접두어 길이와 깊이 제한에서 제외한다.
+	return prefix != "" && len(prefix) <= 80 && !strings.ContainsAny(prefix, "+#\x00") &&
+		!strings.HasPrefix(prefix, "$") && strings.Count(prefix, "/") <= 3 && !strings.HasSuffix(prefix, "/")
 }
 
 func (p *MQTTProfile) tlsConfig() (*tls.Config, error) {

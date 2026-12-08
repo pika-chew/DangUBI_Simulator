@@ -271,7 +271,14 @@ func TestMQTTStreamParallelCancellation(t *testing.T) {
 }
 
 func TestMQTTSessionFixedAssignmentAndPark(t *testing.T) {
+	for _, prefix := range []string{"sim-test", "$aws/rules/ubi_simulator/ubi-simulator"} {
+		t.Run(prefix, func(t *testing.T) { testMQTTSessionFixedAssignmentAndPark(t, prefix) })
+	}
+}
+
+func testMQTTSessionFixedAssignmentAndPark(t *testing.T, prefix string) {
 	broker, profile := localBroker(t, false, false)
+	profile.TopicPrefix = prefix
 	req := request("shared", 1)
 	req.MQTT = profile
 	req.Assignments = []Assignment{{"v000001", "sim-stream-c1"}, {"v000002", "sim-stream-c1"}}
@@ -299,8 +306,13 @@ func TestMQTTSessionFixedAssignmentAndPark(t *testing.T) {
 	}
 	broker.mu.Lock()
 	defer broker.mu.Unlock()
-	if broker.published != 4 || len(broker.ids) != 1 {
+	if broker.published != 4 || len(broker.ids) != 1 || len(broker.receivedTopics) != 4 {
 		t.Fatal("브로커 수신/배정 불일치")
+	}
+	for i, topic := range broker.receivedTopics {
+		if want := fmt.Sprintf("%s/stream/v%06d/obd", prefix, i%2+1); topic != want {
+			t.Fatalf("topic = %q, want %q", topic, want)
+		}
 	}
 }
 

@@ -26,6 +26,21 @@ import (
 	"github.com/eclipse/paho.mqtt.golang/packets"
 )
 
+func TestMQTTTopicPrefix(t *testing.T) {
+	for _, prefix := range []string{"ubi-simulator", "$aws/rules/ubi_simulator/ubi-simulator"} {
+		if !validMQTTTopicPrefix(prefix) {
+			t.Errorf("rejected valid prefix %q", prefix)
+		}
+	}
+	for _, prefix := range []string{"$aws/things/test", "$aws/rules/ubi_simulator", "$aws/rules//ubi-simulator",
+		"$aws/rules/ubi-simulator/ubi-simulator", "$aws/rules/ubi_simulator//ubi-simulator",
+		"$aws/rules/ubi_simulator/ubi-simulator/#", "$aws/rules/ubi_simulator/ubi-simulator/"} {
+		if validMQTTTopicPrefix(prefix) {
+			t.Errorf("accepted invalid prefix %q", prefix)
+		}
+	}
+}
+
 type testBroker struct {
 	listener          net.Listener
 	mu                sync.Mutex
