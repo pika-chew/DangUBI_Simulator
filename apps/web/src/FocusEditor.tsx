@@ -1,6 +1,6 @@
 import {useState} from "react";
 import {InfoHint} from "./InfoHint";
-import {binLabel,defaultFocusWindow,focusIssues,minuteOf,shapeLabels,TOLERANCE_PERCENT,weekdayNames,
+import {binLabel,defaultFocusWindow,focusIssues,metricLabels,minuteOf,shapeLabels,TOLERANCE_PERCENT,weekdayNames,
   type FocusReport,type FocusWindow,type TrafficFocus} from "./trafficFocus";
 
 /** 운행 집중 시간대 입력. 상시 운영·시험 실행 공용. */
@@ -12,7 +12,7 @@ export function FocusEditor({value,onChange,disabled}:{value:TrafficFocus|null|u
   return <div className="focus-editor">
     <div className="focus-control">
       <label className="schedule-check"><input type="checkbox" disabled={disabled} checked={!!value} onChange={e=>onChange(e.target.checked?{windows:[defaultFocusWindow()]}:null)}/> 운행 집중 시간대 사용</label>
-      <InfoHint label="운행 집중 시간대" text="차량의 출발 시간을 흩어 조정해 지정 구간의 평균 동시 운행 비율을 목표에 가깝게 맞춥니다." range={`시간대 1~3개 · 04:00~24:00 · 10분~4시간 · 목표 1~100% · 허용 ±${TOLERANCE_PERCENT}%p`}/>
+      <InfoHint label="운행 집중 시간대" text="차량별 출발 시간을 조정해 선택한 시간대에 운행이 겹치도록 합니다." range={`시간대 1~3개 · 04:00~24:00 · 10분~4시간 · 목표 1~100% · 허용 ±${TOLERANCE_PERCENT}%p`}/>
       <span className="note">{value?`${windows.length} / 3개 설정됨`:"기본 일정 사용 중"}</span>
     </div>
     {windows.map((w,i)=><fieldset key={i} className="focus-window" disabled={disabled}>
@@ -29,11 +29,19 @@ export function FocusEditor({value,onChange,disabled}:{value:TrafficFocus|null|u
         <div className="focus-window-group">
           <b>운행 분포</b>
           <div className="focus-window-fields">
-            <label><span className="label-line">목표 동시 운행 (%) <InfoHint label="목표 동시 운행" text="이 시간대에 같은 순간 운행하는 차량의 평균 비율입니다." range="1~100%"/></span>
+            <label><span className="label-line">목표 동시 운행 (%) <InfoHint label="목표 동시 운행" text="전체 운영 차량 중 동시에 운행하는 차량의 목표 비율입니다." range="1~100%"/></span>
               <input type="number" min={1} max={100} value={w.target_percent} onChange={e=>patch(i,{target_percent:Number(e.target.value)})}/></label>
             <label><span className="label-line">형태 <InfoHint label="형태" text="봉우리형은 구간 가운데에 몰리고, 평탄형은 구간 내내 고르게 분포합니다."/></span>
               <select value={w.shape} onChange={e=>patch(i,{shape:e.target.value as FocusWindow["shape"]})}>{Object.entries(shapeLabels).map(([k,t])=><option key={k} value={k}>{t}</option>)}</select></label>
           </div>
+          <label><span className="label-line">목표 기준 <InfoHint label="목표 기준" text="구간 평균은 전체 시간대를, 10분 피크는 가장 붐비는 연속 10분의 평균을 기준으로 합니다."/></span>
+            <select value={w.target_metric??"average"} onChange={e=>patch(i,{target_metric:e.target.value as FocusWindow["target_metric"]})}>
+              <option value="average">구간 평균</option><option value="peak_10m">10분 피크</option>
+            </select>
+          </label>
+          <div className="focus-control"><label className="schedule-check"><input type="checkbox" checked={w.allow_idle_trips??false}
+            onChange={e=>patch(i,{allow_idle_trips:e.target.checked})}/>미운행 차량도 참여</label>
+            <InfoHint label="미운행 차량도 참여" text="그날 쉬는 차량에 운행을 한 건씩 추가해 목표에 가까워지도록 합니다."/></div>
         </div>
       </div>
       <div className="focus-days">
@@ -54,9 +62,11 @@ export function FocusEditor({value,onChange,disabled}:{value:TrafficFocus|null|u
 /** 집중 결과 보고: 시간대별 표 + 10분 단위 동시 운행 비교 그래프(기본 vs 집중 적용). */
 export function FocusReportView({report}:{report:FocusReport}) {
   return <div className="focus-report">
-    <div className="table-scroll"><table><thead><tr><th>시간대</th><th>목표</th><th>기본 일정</th><th>집중 적용(계획)</th><th>가능 최대</th><th>그날 운행 차량</th><th>판정</th></tr></thead>
-      <tbody>{report.windows.map(w=><tr key={w.index}><td>{w.start}~{w.end} · {shapeLabels[w.shape]??w.shape}</td><td>{w.target_percent}%</td><td>{w.baseline_percent}%</td><td><b>{w.planned_percent}%</b></td>
-        <td>{w.maximum_percent}%</td><td>{w.active_vehicle_percent}%</td><td>{w.within_tolerance?`달성(±${TOLERANCE_PERCENT}%p)`:"미달"}{w.reasons.length>0&&<ul className="note">{w.reasons.map(r=><li key={r}>{r}</li>)}</ul>}</td></tr>)}</tbody></table></div>
+    <div className="table-scroll"><table><thead><tr><th>시간대</th><th>목표</th><th>기본 일정</th><th>예상 동시 운행</th><th>가능 최대</th><th>예상 10분 피크</th><th>10분 피크 최대</th><th>판정</th></tr></thead>
+      <tbody>{report.windows.map(w=><tr key={w.index}><td>{w.start}~{w.end} · {shapeLabels[w.shape]??w.shape}</td><td>{metricLabels[w.target_metric??"average"]} {w.target_percent}%</td><td>{w.baseline_percent}%</td><td><b>{w.planned_percent}%</b></td>
+        <td>{w.maximum_percent}%</td><td>{w.planned_peak_percent==null?"—":`${w.planned_peak_percent}%`}</td><td>{w.maximum_peak_percent==null?"—":`${w.maximum_peak_percent}%`}</td>
+        <td>{w.within_tolerance?`달성(±${TOLERANCE_PERCENT}%p)`:"목표 범위 밖"}{w.reasons.length>0&&<ul className="note">{w.reasons.map(r=><li key={r}>{r}</li>)}</ul>}</td></tr>)}</tbody></table></div>
+    <p className="note">가능 최대는 현재 운행 길이와 배정 규칙에서 계산한 추정치입니다. 그래프는 정각 기준 10분 칸으로 표시합니다.</p>
     {report.bins&&<FocusChart report={report}/>}
   </div>;
 }
@@ -100,6 +110,6 @@ export function FocusDays({reports}:{reports:FocusReport[]}) {
   return <details className="schedule-advanced" open><summary>운행 집중 시간대 결과</summary>
     <label>날짜<select value={report.date} onChange={e=>setDay(e.target.value)}>{reports.map(r=><option key={r.date} value={r.date}>{r.date}{r.windows.length?"":" · 적용 요일 아님"}</option>)}</select></label>
     {report.windows.length?<FocusReportView report={report}/>:<p className="note">이 날짜는 적용 요일이 아니라 기본 일정을 그대로 씁니다.</p>}
-    <p className="note">일정 전체 {report.vehicles.toLocaleString()}대 기준 계획값입니다. 조정한 일정이며 차량의 운행 길이·횟수·쉬는 날은 바꾸지 않습니다.</p>
+    <p className="note">일정 전체 {report.vehicles.toLocaleString()}대 기준 계획값입니다.</p>
   </details>;
 }

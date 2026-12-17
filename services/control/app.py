@@ -13,6 +13,7 @@ from services.control.runtime import RuntimePaths
 from services.control.transmission_goal import assess
 from services.control.operating import PROFILES, MAX_VEHICLES, TRIAL_DAYS, TRIAL_DURATION_MS
 from services.control.registry import Registry, RegistryError
+from services.control.traffic_focus import TrafficFocus
 from services.control.vault import UnconfiguredVault, VaultPseudonyms, VaultUnavailable
 from services.control.vault_identity import is_vault_identity
 from services.control.vin import trial_vins
@@ -919,6 +920,20 @@ def operations_cancel_settings():
     except RuntimeError as error:
         raise HTTPException(409, detail=str(error)) from error
     return operation().status()
+
+
+class ScheduleFocus(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    traffic_focus: TrafficFocus | None
+
+
+@app.post("/api/operations/focus/apply", status_code=202)
+def operations_schedule_focus(body: ScheduleFocus):
+    try:
+        effective_date = operation().schedule_focus(body.traffic_focus)
+    except RuntimeError as error:
+        raise HTTPException(409, detail=str(error)) from error
+    return {"effective_date": effective_date}
 
 
 @app.post("/api/operations/reset")

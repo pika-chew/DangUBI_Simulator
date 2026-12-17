@@ -12,7 +12,7 @@ from services.control.journey_schedule import varied_day
 from services.control.natural_schedule import DAY_MS, day_bounds, raw_day
 from services.control.operating import TRIAL_VEHICLES
 from services.control.schedule_obd import ScheduledOBDRequest, generate, key_for
-from services.control.traffic_focus import TrafficFocus, active_windows, adjust, calibrate, days_between, midnight_ms
+from services.control.traffic_focus import TrafficFocus, active_windows, adjust, calibrate, days_between, midnight_ms, optional_trip
 
 
 NATURAL_FLEET_VERSION = "fleet-plan-5"
@@ -183,11 +183,18 @@ def focus_report(req, day):
     key = (hashlib.sha256(req.model_dump_json().encode()).hexdigest(), day.isoformat())
     if key not in _FOCUS_CACHE:
         assigned = allocation(req)
-        vehicles = [(base_day(req, v, fixed, day), focus_rng(req, v, day)) for v, fixed in assigned.items()]
+        vehicles = [(base_day(req, v, fixed, day), focus_rng(req, v, day), focus_extra(req, v, fixed, day))
+                    for v, fixed in assigned.items()]
         if len(_FOCUS_CACHE) > 256:
             _FOCUS_CACHE.clear()
         _FOCUS_CACHE[key] = calibrate(vehicles, req.traffic_focus, day, keep_day_boundaries=req.fleet_version == NATURAL_FLEET_VERSION)
     return _FOCUS_CACHE[key]
+
+
+def focus_extra(req, vehicle, fixed, day):
+    if any(window.allow_idle_trips for _, window, _, _ in active_windows(req.traffic_focus, day)):
+        return optional_trip(fixed, req.trip_min_minutes, req.trip_max_minutes, focus_rng(req, vehicle, day))
+    return None
 
 
 def focus_summary(req):
@@ -208,7 +215,8 @@ def iter_vehicle_days(req, vehicle, fixed, only=None, focus=True):
         for day in days_between(first, last):
             report = focus_report(req, day)
             ps = {int(k): v for k, v in report["ps"].items()}
-            for a, b, road in adjust(base_day(req, vehicle, fixed, day), req.traffic_focus, day, ps, focus_rng(req, vehicle, day)):
+            for a, b, road in adjust(base_day(req, vehicle, fixed, day), req.traffic_focus, day, ps, focus_rng(req, vehicle, day),
+                                      extra=focus_extra(req, vehicle, fixed, day)):
                 yield {"start": datetime.fromtimestamp(a / 1000, KST).isoformat(), "end": datetime.fromtimestamp(b / 1000, KST).isoformat(), "road_profile": road}
         return
     first, last = context_days(req)
@@ -286,7 +294,8 @@ def _natural_days(req, vehicle, fixed, only, focus):
         midnight = midnight_ms(day)
         if has_focus:
             ps = {int(k): v for k, v in focus_report(req, day)["ps"].items()}
-            trips = adjust(trips, req.traffic_focus, day, ps, focus_rng(req, vehicle, day), keep_day_boundaries=True)
+            trips = adjust(trips, req.traffic_focus, day, ps, focus_rng(req, vehicle, day), keep_day_boundaries=True,
+                           extra=focus_extra(req, vehicle, fixed, day))
         for a, b, road in trips:
             if midnight <= a < midnight + DAY_MS:
                 yield {"start": datetime.fromtimestamp(a / 1000, KST).isoformat(),

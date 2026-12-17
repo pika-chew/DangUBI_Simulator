@@ -1,5 +1,5 @@
 /** 상시 운영 화면의 입력 확인·표시 문구. 서버 검사(operation_plan.OperationSettings, RegisterVehicles)와 같은 범위를 쓴다. */
-import {focusIssues,type TrafficFocus} from "./trafficFocus.ts";
+import {comparableFocus,focusIssues,type FocusMetric,type TrafficFocus} from "./trafficFocus.ts";
 export const legacyOperationSchedule="operations-plan-1";
 export const currentOperationSchedule="operations-plan-2";
 export type OperationSettings={transport:"dry_run"|"mqtt";interval_ms:number;client_count:number;duration_cap_days:number;
@@ -19,11 +19,12 @@ export type OperationStatus={state:"stopped"|"running"|"pausing"|"paused"|"stopp
   stop_reason:string|null;error:string|null;virtual_checkpoint_ms:number|null;window_end_ms?:number|null;reset_start_ms?:number|null;session_started_at:string|null;
   live:{state?:string;stopping?:boolean;stop_reason?:string|null;recovering?:boolean;vehicles?:number;virtual_anchor_ms?:number;virtual_now_ms?:number;
     stop_estimate_ms?:number|null;
-    driving_now?:number;memory?:{rss_bytes:number;limit_bytes:number;warn_bytes:number;warning:boolean;limit_source?:"setting"|"default"|"container"}|null;focus?:{start:string;end:string;target_percent:number;planned_percent:number;window_planned_percent:number;actual_percent:number}|null;
+    driving_now?:number;memory?:{rss_bytes:number;limit_bytes:number;warn_bytes:number;warning:boolean;limit_source?:"setting"|"default"|"container"}|null;focus?:{start:string;end:string;target_percent:number;target_metric?:FocusMetric;planned_percent:number;window_planned_percent:number;actual_percent:number}|null;
     mqtt?:Record<string,number|null>;result?:{processed_messages:number;confirmed_messages:number;trip_count:number;microtrip_count:number;
       recovered_trips:number;payload_bytes:number;simulation_time_ms:number;samples:{vehicle_alias:string;client_id:string;topic:string;message:string}[]}};
   registry:RegistrySummary;recovery?:{trips:number;settings:OperationSettings|null}|null;
   totals?:Record<OperationSettings["transport"],OperationTotals>;
+  focus_schedule?:{date:string;pending:boolean;traffic_focus:TrafficFocus|null}[];
   pending_settings?:{state:"waiting"|"starting"|"blocked";changed:string[];reason:string|null;requested_at:string;settings:OperationSettings}|null};
 
 export const defaultOperationSettings:OperationSettings={transport:"dry_run",schedule_version:currentOperationSchedule,interval_ms:2000,client_count:500,duration_cap_days:7,vehicle_count:null,
@@ -36,7 +37,7 @@ export const patternLabels:Record<string,string>={commute:"출퇴근형",daytime
 export const eventLabels:Record<string,string>={start:"운영 시작",stopping:"정상 중단 시작",graceful_stop:"정상 중단 완료",abnormal_stop:"비정상 종료",
   operation_reset:"운영 초기화",
   vehicle_reinstated:"제외 차량 재편입",vehicle_deleted:"제외 차량 영구 삭제",
-  paused:"일시중지",resumed:"재개",settings_change:"설정 변경 요청",settings_restarted:"새 설정으로 자동 재시작",settings_restart_blocked:"자동 재시작 안 함",settings_change_cancelled:"설정 변경 취소",recover_trip:"운행 복구(중복 가능 구간)",memory_warning:"메모리 경고",removed:"차량 제외 완료",cleanup_loss:"손실 기록 후 제외"};
+  paused:"일시중지",resumed:"재개",settings_change:"설정 변경 요청",settings_restarted:"새 설정으로 자동 재시작",settings_restart_blocked:"자동 재시작 안 함",settings_change_cancelled:"설정 변경 취소",focus_scheduled:"집중 설정 예약",recover_trip:"운행 복구(중복 가능 구간)",memory_warning:"메모리 경고",removed:"차량 제외 완료",cleanup_loss:"손실 기록 후 제외"};
 
 const within=(value:number,min:number,max:number,integer=true)=>Number.isFinite(value)&&value>=min&&value<=max&&(!integer||Number.isInteger(value));
 
@@ -110,6 +111,6 @@ export const settingLabels:Record<keyof OperationSettings,string>={transport:"�
 /** 복구 대기 운행의 당시 설정과 현재 입력이 다른 항목(화면 이름). 서버 operation_runtime.settings_diff와 같은 기준. */
 export function recoveryDiff(current:OperationSettings,saved:OperationSettings|null):string[] {
   if(!saved)return [];
-  const value=(settings:OperationSettings,k:keyof OperationSettings)=>settings[k]??(k==="schedule_version"?legacyOperationSchedule:null);
+  const value=(settings:OperationSettings,k:keyof OperationSettings)=>k==="traffic_focus"?comparableFocus(settings.traffic_focus):settings[k]??(k==="schedule_version"?legacyOperationSchedule:null);
   return (Object.keys(settingLabels) as (keyof OperationSettings)[]).filter(k=>JSON.stringify(value(current,k))!==JSON.stringify(value(saved,k))).map(k=>settingLabels[k]);
 }

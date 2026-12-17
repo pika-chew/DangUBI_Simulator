@@ -89,14 +89,14 @@ class BoundedSchedule:
         if s["trip"] is not None:
             item=(s["due"],s["vehicle"],s["revision"])
             heapq.heappush(self.heads,item)
-            if not s["queue"] and s["future"] is None:heapq.heappush(self.ready[s["owner"]],item)
+            if not s["queue"] and s["future"] is None and "plan_after_ms" not in s["trip"]:heapq.heappush(self.ready[s["owner"]],item)
         if len(self.heads)>2*len(self.states)+1:
             self.heads=[(x["due"],x["vehicle"],x["revision"]) for x in self.states.values() if x["trip"] is not None]
             heapq.heapify(self.heads)
         owner=s["owner"]
         if len(self.ready[owner])>2*self.owner_counts[owner]+1:
             self.ready[owner]=[(x["due"],x["vehicle"],x["revision"]) for x in self.states.values()
-                if x["owner"]==owner and x["trip"] is not None and not x["queue"] and x["future"] is None]
+                if x["owner"]==owner and x["trip"] is not None and "plan_after_ms" not in x["trip"] and not x["queue"] and x["future"] is None]
             heapq.heapify(self.ready[owner])
     def peek(self,heap,ready=False):
         while heap:
@@ -108,6 +108,9 @@ class BoundedSchedule:
         s["trip"]=None if s.get("retired") else next(s["trips"],None);s["offset"]=0;s["more"]=True
         if s["trip"]:
             t=s["trip"];interval=self.data["config"]["interval_ms"]
+            if "plan_after_ms" in t:
+                s["due"]=t["plan_after_ms"]
+                return
             seq=max(0,(t["observed_start_ms"]-t["start_ms"]+interval-1)//interval)
             s["due"]=min(t["start_ms"]+seq*interval,t["observed_end_ms"])
     def account(self):
@@ -214,7 +217,11 @@ class BoundedSchedule:
                 continue
             if head is None:break
             s=head
-            if s["queue"]:
+            if "plan_after_ms" in s["trip"]:
+                if not self.gate(self.due_offset(s["due"])):return
+                self.advance(s)
+                self.track(s)
+            elif s["queue"]:
                 message,synthetic,size=s["queue"][0]
                 if not self.gate(self.due_offset(message["ts"])):return
                 s["queue"].popleft();self.queued_count-=1;self.queued_bytes-=size;self.stats["emitted_messages"]+=1;self.consuming_bytes=size;self.consuming_count=1;self.account()

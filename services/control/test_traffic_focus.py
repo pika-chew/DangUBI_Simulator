@@ -1,16 +1,16 @@
 """운행 집중 시간대: 조정 규칙, 목표 맞춤, 상시 운영 날짜별 고정, 시험 일정 연결, 설정 변경 자동 재시작."""
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 import time
 
 import pytest
 from pydantic import ValidationError
 
-from services.control.operation_plan import FocusPlanner, OperationSettings, base_day_trips, day_trips, vehicle_key
+from services.control.operation_plan import FocusPlanner, OperationSettings, base_day_trips, day_trips, upcoming, vehicle_key
 from services.control.operation_runtime import OperationController
 from services.control.registry import DevelopmentPseudonyms, Registry
 from services.control.schedule import KST
 from services.control.test_operation_runtime import SHORT, WORKER, validate, wait_for
-from services.control.traffic_focus import TrafficFocus, active_windows, coverage
+from services.control.traffic_focus import TrafficFocus, active_windows, calibrate, coverage, midnight_ms
 
 DAY = date(2026, 12, 1)  # 화요일
 FOCUS = {"windows": [{"start": "08:20", "end": "08:50", "target_percent": 40, "shape": "peak"},
@@ -39,6 +39,73 @@ def test_focus_settings_validation():
     ok = TrafficFocus.model_validate(FOCUS)
     assert ok.windows[0].weekdays == [1, 2, 3, 4, 5]
     assert active_windows(ok, date(2026, 12, 5)) == []  # 토요일: 기본 평일만
+
+
+def test_rolling_peak_and_optional_idle_trips():
+    from random import Random
+
+    def rng_for(kind, index):
+        return Random(f"{kind}-{index}")
+
+    base = midnight_ms(DAY)
+    at = lambda minutes: base + minutes * 60000
+    # 08:03~08:13은 정각 기준 10분 그래프에서는 두 칸에 나뉜다.
+    inputs = [([(at(483), at(493), "urban")], rng_for, None),
+              ([], rng_for, (30 * 60000, "urban"))]
+    window = {"start": "08:00", "end": "08:30", "target_percent": 55}
+    average = calibrate(inputs, TrafficFocus(windows=[window]), DAY)["windows"][0]
+    peak = calibrate(inputs, TrafficFocus(windows=[{**window, "target_metric": "peak_10m"}]), DAY)["windows"][0]
+    optional = calibrate(inputs, TrafficFocus(windows=[{**window, "target_metric": "peak_10m",
+                                                      "allow_idle_trips": True, "target_percent": 100}]), DAY)["windows"][0]
+    assert average["planned_percent"] == 16.7
+    assert average["planned_peak_percent"] == peak["planned_percent"] == 50
+    assert peak["maximum_peak_percent"] == 50
+    assert optional["maximum_peak_percent"] > peak["maximum_peak_percent"]
+    assert optional["planned_peak_percent"] == optional["maximum_peak_percent"]
+
+
+@pytest.mark.skipif(not WORKER.is_file(), reason="Worker 필요")
+def test_focus_reservation_preserves_running_session_and_waits_before_planning(tmp_path):
+    reg, settings, _ = fleet(tmp_path, count=2, focus=None, day_off_probability=1)
+    wall = datetime(2026, 12, 1, 12, 0, tzinfo=KST).timestamp()
+    ops = OperationController(reg, WORKER, validate, clock=lambda: wall)
+    ops.start(settings)
+    try:
+        assert wait_for(lambda: ops.live.get("vehicles") == 2 and ops.focus_calendar.planned_through == DAY)
+        session = ops.thread, ops.job
+        planner = ops.focus_calendar
+        assert planner.planned_through == DAY
+        focus = TrafficFocus.model_validate(FOCUS)
+        next_day = DAY + timedelta(days=1)
+        assert ops.schedule_focus(focus) == next_day.isoformat()
+        assert (ops.thread, ops.job) == session
+        assert not ops.graceful.is_set() and ops.status()["settings"]["traffic_focus"] is None
+        assert ops.status()["focus_schedule"][0]["pending"] is True
+        assert reg.operation()["focus_changes"][next_day.isoformat()] == focus.model_dump()
+        assert planner.for_day(DAY).settings.traffic_focus is None
+        assert planner.for_day(next_day).settings.traffic_focus == focus
+        assert ops.schedule_focus(None) == (next_day + timedelta(days=1)).isoformat()
+    finally:
+        if ops.running():
+            ops.stop(force=True)
+        assert ops.wait(20)
+
+
+def test_idle_vehicle_can_start_on_the_day_focus_is_enabled(tmp_path):
+    from services.control.operation_plan import DAY_PREPARATION_MS, OperationFocusCalendar
+
+    reg, settings, _ = fleet(tmp_path, count=1, focus=None, day_off_probability=1)
+    next_day = DAY + timedelta(days=1)
+    planner = OperationFocusCalendar(settings, reg.seed(), reg, {})
+    vehicle = reg.session_vehicles()[0]
+    planner.add(vehicle["id"], vehicle["fixed"])
+    trips = upcoming(settings, reg.seed(), vehicle["id"], vehicle["fixed"], DAY, midnight_ms(DAY), None,
+                     planner, defer_days=True)
+    assert next(trips) == {"plan_after_ms": midnight_ms(next_day) - DAY_PREPARATION_MS}
+    assert planner.planned_through == DAY
+    focus = TrafficFocus(windows=[{"start": "08:00", "end": "08:30", "target_percent": 100, "allow_idle_trips": True}])
+    planner.changes[next_day.isoformat()] = focus.model_dump()
+    assert midnight_ms(next_day) <= next(trips)["start_ms"] < midnight_ms(next_day + timedelta(days=1))
 
 
 def test_focus_raises_concurrency_and_keeps_vehicle_rules(tmp_path):
@@ -165,7 +232,6 @@ def test_focus_api_preview_and_apply_guards(tmp_path, monkeypatch):
 def test_small_fleet_stops_at_the_closest_point_to_target():
     """차량이 적으면 한 대의 몫이 커서 목표를 넘기는 쪽과 못 미치는 쪽 중 가까운 쪽을 고른다."""
     import random
-    from services.control.traffic_focus import calibrate, midnight_ms
     base = midnight_ms(DAY)
     trips = lambda h: [(base + h * 3600000, base + h * 3600000 + 60 * 60000, "urban")]
     rngs = lambda n: (lambda kind, index: random.Random(f"{n}|{kind}|{index}"))

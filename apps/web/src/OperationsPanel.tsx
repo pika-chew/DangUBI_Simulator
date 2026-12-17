@@ -51,7 +51,8 @@ export function OperationsPanel({onActivity,renderMessages}:{onActivity:(text:st
   useEffect(()=>{
     if(!status)return;
     if(!settingsLoaded){
-      if(status.settings)setSettings({...defaultOperationSettings,...status.settings,
+      const queued=status.running?status.focus_schedule?.filter(item=>item.pending).at(-1):undefined;
+      if(status.settings)setSettings({...defaultOperationSettings,...status.settings,...(queued?{traffic_focus:queued.traffic_focus}:{}),
         schedule_version:status.running?status.settings.schedule_version??legacyOperationSchedule:currentOperationSchedule});
       setSettingsLoaded(true);
     }
@@ -85,6 +86,12 @@ export function OperationsPanel({onActivity,renderMessages}:{onActivity:(text:st
   const waiting=change?.state==="waiting"||change?.state==="starting";
   const canReset=!!status&&!running&&status.state==="stopped"&&!waiting;
   const changes=running&&status?.settings?recoveryDiff(settings,{...defaultOperationSettings,schedule_version:legacyOperationSchedule,...status.settings}):[];
+  const queuedFocus=status?.focus_schedule?.filter(item=>item.pending)??[];
+  const lastQueuedFocus=queuedFocus.at(-1);
+  const focusChanged=running&&status?.settings&&recoveryDiff(settings,{
+    ...settings,traffic_focus:lastQueuedFocus?lastQueuedFocus.traffic_focus:status.settings.traffic_focus,
+  }).length>0;
+  const restartChanged=changes.some(name=>name!=="운행 집중 시간대");
   const focusNow=status?.live?.focus??null;
   const live=status?.live?.result;
   const totals=status?.totals?.[status?.settings?.transport??settings.transport];
@@ -110,7 +117,7 @@ export function OperationsPanel({onActivity,renderMessages}:{onActivity:(text:st
     <section className="card"><div className="panel-heading"><div><h2>운영 상태</h2><p className="note">{operationState(status)}{status?.live?.recovering?" · 확인 지점부터 복구 중":""}</p></div>
       <div className="schedule-actions">
         {running
-          ?<button className="primary" disabled={busy||waiting||!changes.length||setIssues.length>0||!!status?.live?.stopping||(settings.transport==="mqtt"&&!confirmMqtt)} onClick={()=>void act("설정 적용",()=>api("/api/operations/settings/apply",{settings,confirm_mqtt:confirmMqtt}),"설정 변경 요청 · 진행 중 운행을 마치면 새 설정으로 자동 시작합니다")}>설정 적용(자동 재시작)</button>
+          ?<button className="primary" disabled={busy||waiting||!restartChanged||basicIssues.length>0||!!status?.live?.stopping||(settings.transport==="mqtt"&&!confirmMqtt)} onClick={()=>void act("설정 적용",()=>api("/api/operations/settings/apply",{settings:{...settings,traffic_focus:status?.settings?.traffic_focus??null},confirm_mqtt:confirmMqtt}),"설정 변경 요청 · 진행 중 운행을 마치면 새 설정으로 자동 시작합니다")}>설정 적용(자동 재시작)</button>
           :<button className="primary" disabled={busy||!status||waiting||setIssues.length>0||recoveryIssues.length>0||(recovery!==null&&!recovery.settings)||(settings.transport==="mqtt"&&!confirmMqtt)} onClick={()=>void act("운영 시작",()=>api("/api/operations/start",{settings,confirm_mqtt:confirmMqtt}),"상시 운영 시작")}>운영 시작</button>}
         <button disabled={busy||!running||status?.state==="stopping"||status?.state==="pausing"} onClick={()=>void act("운영 시각 제어",()=>api(status?.state==="paused"?"/api/operations/resume":"/api/operations/pause",{}))}>{status?.state==="paused"?"운영 재개":"일시중지"}</button>
         <button disabled={busy||!running||!!status?.live?.stopping} onClick={()=>void act("정상 중단",()=>api("/api/operations/stop",{force:false}),"정상 중단 요청 · 진행 중 운행을 마치고 멈춥니다")}>정상 중단</button>
@@ -167,7 +174,7 @@ export function OperationsPanel({onActivity,renderMessages}:{onActivity:(text:st
         <p className="note">위 카드는 이번 실행 집계입니다. 누적은 약 5초마다 저장합니다.</p>
         {(recoveredCount>0||totals.legacy_excluded>0)&&<p className="note">이전 완료 운행에서 복원한 {recoveredCount.toLocaleString()}건을 포함합니다. 이전 생성·확인 기록은 완료 운행 기준 추정입니다.{totals.legacy_excluded>0?` 복원에서 빠진 이전 운행 ${totals.legacy_excluded.toLocaleString()}건.`:""}</p>}
       </section>}
-      {focusNow&&<p className="context-note" role="status">집중 시간대 {focusNow.start}~{focusNow.end} · 목표 {focusNow.target_percent}% · 계획(구간 평균) {focusNow.window_planned_percent}% · 계획(현재 10분) {focusNow.planned_percent.toFixed(1)}% · <b>실제 운행 {focusNow.actual_percent}%</b> <InfoHint label="집중 시간대 비교" text="계획은 날짜별로 고정된 조정 일정의 동시 운행 비율, 실제 운행은 지금 운행 중인 차량 비율입니다. 생성·확인(PUBACK)은 위 지표를 봅니다."/></p>}
+      {focusNow&&<p className="context-note" role="status">집중 시간대 {focusNow.start}~{focusNow.end} · 목표 {focusNow.target_percent}% · 계획({focusNow.target_metric==="peak_10m"?"10분 피크":"구간 평균"}) {focusNow.window_planned_percent}% · 계획(현재 10분) {focusNow.planned_percent.toFixed(1)}% · <b>실제 운행 {focusNow.actual_percent}%</b> <InfoHint label="집중 시간대 비교" text="계획은 날짜별로 고정된 조정 일정의 동시 운행 비율, 실제 운행은 지금 운행 중인 차량 비율입니다."/></p>}
       {status?.live?.memory?.warning&&<p className="context-note" role="alert">메모리 경고 · {gib(status.live.memory.rss_bytes)} 사용 중(경고선 {gib(status.live.memory.warn_bytes)}, 상한 {gib(status.live.memory.limit_bytes)}). 운영 차량 수나 생성 Worker 수를 줄이거나 집중 시간대 목표를 낮추세요.</p>}
       {status?.live?.mqtt&&<p className="note">MQTT · 접속 {status.live.mqtt.connected_clients??0} · 현재 연결 {status.live.mqtt.active_clients??0} · 발행 {status.live.mqtt.publish_attempts??0} · PUBACK {status.live.mqtt.puback_count??0} · 미확인 {status.live.mqtt.unconfirmed_messages??0}</p>}
       {live&&live.samples.length>0&&<details><summary>최근 전송 본문 표본 · 최대10건</summary><p className="note">본문 맨 앞의 vehicleId는 송신에 사용한 VIN입니다. 토픽: {live.samples[0].topic}</p><pre className="sample-json">{live.samples.map(s=>s.message).join("\n")}</pre></details>}
@@ -190,7 +197,7 @@ export function OperationsPanel({onActivity,renderMessages}:{onActivity:(text:st
         <label><span className="label-line">이상 이벤트 강도</span><select value={settings.anomaly_intensity} onChange={e=>setSettings({...settings,anomaly_intensity:e.target.value as OperationSettings["anomaly_intensity"]})}><option value="low">낮음</option><option value="medium">보통</option><option value="high">높음</option></select></label>
         <label><span className="label-line">생성 Worker</span><select value={settings.generation_workers} onChange={e=>setSettings({...settings,generation_workers:Number(e.target.value)})}><option value={1}>1개</option><option value={2}>2개</option><option value={4}>4개</option></select></label>
       </div></details>
-      <details className="schedule-advanced" open={!!settings.traffic_focus}><summary>운행 집중 시간대</summary>
+      <details className="schedule-advanced" open={!!settings.traffic_focus||queuedFocus.length>0}><summary>운행 집중 시간대</summary>
         <FocusEditor value={settings.traffic_focus} onChange={next=>{setSettings({...settings,traffic_focus:next});setFocusPreview(null);}}/>
         {settings.traffic_focus&&<div className="focus-preview-controls">
           <p className="note">선택한 날짜의 기본 일정과 집중 적용 후 예상 운행량을 비교합니다. 운영을 시작하거나 전송하지 않습니다.</p>
@@ -201,6 +208,15 @@ export function OperationsPanel({onActivity,renderMessages}:{onActivity:(text:st
           {previewBlock&&<p className="note" id="operation-focus-preview-block">{previewBlock}</p>}
         </div>}
         {focusPreview&&<><p className="note">{focusPreview.date} · 현재 명부에서 운영에 넣을 {focusPreview.vehicles.toLocaleString()}대 기준 예상입니다. 실제 운영은 그 날짜를 처음 쓸 때의 운영 차량으로 정하고 고정합니다.</p><FocusReportView report={focusPreview}/></>}
+        {running&&<div className="focus-preview-controls">
+          <button type="button" disabled={busy||waiting||!focusChanged||setIssues.length>basicIssues.length||!!status?.live?.stopping}
+            onClick={()=>void act("집중 설정 예약",async()=>{
+              const result=await api<{effective_date:string}>("/api/operations/focus/apply",{traffic_focus:settings.traffic_focus??null});
+              setNotice(`집중 설정 예약 · 가상 날짜 ${result.effective_date}부터 적용`);
+            })}>집중 설정 예약</button>
+          <p className="note">집중 설정은 이미 계산된 운행 이후 적용 가능한 가상 날짜부터 반영합니다. 현재 운영과 연결은 이어집니다.</p>
+          {queuedFocus.map(item=><p className="context-note" key={item.date}>가상 날짜 {item.date}부터 {item.traffic_focus?"집중 설정 변경":"기본 일정 사용"}</p>)}
+        </div>}
       </details>
       {basicIssues.length>0&&<ul className="note">{basicIssues.map(i=><li key={i}>{i}</li>)}</ul>}
       {settings.transport==="mqtt"&&<label className="schedule-check"><input type="checkbox" checked={confirmMqtt} onChange={e=>setConfirmMqtt(e.target.checked)}/>설정된 브로커로 실제 전송하는 데 동의합니다.</label>}

@@ -324,6 +324,7 @@ def fixture_profile(tmp_path, request):
 @pytest.mark.skipif(not WORKER.is_file(), reason="Worker 필요")
 @pytest.mark.parametrize("identity_mode", ["legacy", "raw", "vault"])
 def test_mqtt_uses_fixed_operation_topic_client_and_identity(tmp_path, fixture_profile, identity_mode):
+    from services.control.traffic_focus import TrafficFocus
     from services.control.test_vault import MockVault
     from services.control.vault_identity import topic_vehicle_id, vehicle_id_value
     reg = registry(tmp_path)
@@ -341,6 +342,12 @@ def test_mqtt_uses_fixed_operation_topic_client_and_identity(tmp_path, fixture_p
     profile.update(execution_profile="operations", max_connecting=10, enabled=True, contract_reviewed=True)
     ops = controller(reg, clock=lambda: (row["end_ms"] - 4000) / 1000)
     ops.start(settings, profile)
+    if identity_mode == "legacy":
+        assert wait_for(lambda: ops.live.get("result", {}).get("confirmed_messages", 0) >= 1)
+        running_thread = ops.thread
+        focus = TrafficFocus(windows=[{"start": "08:00", "end": "08:30", "target_percent": 55, "target_metric": "peak_10m"}])
+        assert ops.schedule_focus(focus) == (day_of(row["end_ms"]) + timedelta(days=1)).isoformat()
+        assert ops.thread is running_thread and not ops.graceful.is_set()
     assert wait_for(lambda: state(reg)[0] is None)
     ops.stop()
     assert ops.wait(20)
@@ -351,6 +358,7 @@ def test_mqtt_uses_fixed_operation_topic_client_and_identity(tmp_path, fixture_p
     report = json.loads(report_path.read_text(encoding="utf-8"))
     assert report["received"] == 4  # 남은 Microtrip 3건 + Trip 1건
     assert ops.live["result"]["confirmed_messages"] == 4
+    assert ops.live["mqtt"]["reconnect_count"] == 0
     assert [message["ty"] for message in report["messages"]] == [4, 4, 4, 3]
     assert set(report["topics"]) == {f"{profile['topic_prefix']}/ops-main/{topic_vehicle_id(alias)}/obd"}
     assert set(report["client_ids"]) == {"sim-ops-main-c001"}

@@ -1,12 +1,20 @@
 /** 운행 집중 시간대 입력·검사(서버 traffic_focus.TrafficFocus와 같은 범위). */
-export type FocusWindow={start:string;end:string;target_percent:number;shape:"peak"|"flat";weekdays:number[]};
+export type FocusMetric="average"|"peak_10m";
+export type FocusWindow={start:string;end:string;target_percent:number;shape:"peak"|"flat";weekdays:number[];
+  target_metric?:FocusMetric;allow_idle_trips?:boolean};
 export type TrafficFocus={windows:FocusWindow[]};
 export type FocusWindowReport={index:number;start:string;end:string;shape:string;target_percent:number;baseline_percent:number;
-  planned_percent:number;maximum_percent:number;active_vehicle_percent:number;within_tolerance:boolean;reasons:string[]};
+  planned_percent:number;maximum_percent:number;active_vehicle_percent:number;within_tolerance:boolean;reasons:string[];
+  target_metric?:FocusMetric;planned_peak_percent?:number;maximum_peak_percent?:number};
 export type FocusReport={date:string;vehicles:number;windows:FocusWindowReport[];bins?:{baseline:number[];adjusted:number[]}};
 
 export const weekdayNames=["월","화","수","목","금","토","일"];
 export const shapeLabels:Record<string,string>={peak:"봉우리형",flat:"평탄형"};
+export const metricLabels:Record<FocusMetric,string>={average:"구간 평균",peak_10m:"10분 피크"};
+
+export function comparableFocus(value:TrafficFocus|null|undefined) {
+  return value?.windows.map(w=>[w.start,w.end,w.target_percent,w.shape,w.weekdays,w.target_metric??"average",w.allow_idle_trips??false])??null;
+}
 export const TOLERANCE_PERCENT=5;
 
 export function defaultFocusWindow(existing:FocusWindow[]=[]):FocusWindow {
