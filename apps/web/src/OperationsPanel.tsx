@@ -1,4 +1,4 @@
-import {useCallback,useEffect,useState,type ReactNode} from "react";
+import {memo,useCallback,useEffect,useState,type ReactNode} from "react";
 import {InfoHint} from "./InfoHint";
 import {api,type Message} from "./SimulationTools";
 import {OperationVehicleView} from "./OperationVehicleView";
@@ -22,6 +22,44 @@ const filterNotes:Record<string,string>={
 
 /** 상시 운영: 차량 명부(VIN·가명 VIN)와 연속 운행·전송을 관리한다. */
 const gib=(bytes:number)=>`${(bytes/1024**3).toFixed(1)}GiB`;
+
+type RecentTransmissions={fetched_at_ms:number;messages:{topic:string;message:string}[]};
+
+const RecentTransmissionsPanel=memo(function RecentTransmissionsPanel() {
+  const [snapshot,setSnapshot]=useState<{at:number;rows:{topic:string;body:string;label:string}[]}|null>(null);
+  const [loading,setLoading]=useState(false);
+  const [error,setError]=useState("");
+
+  async function refresh(){
+    setLoading(true);
+    setError("");
+    try{
+      const response=await api<RecentTransmissions>("/api/operations/recent-transmissions");
+      const rows=response.messages.map(({topic,message})=>{
+        const body=JSON.parse(message) as {ty:number;published?:number};
+        const kind=body.ty===3?"Trip":"Microtrip";
+        return {topic,body:JSON.stringify(body,null,2),label:`${kind} · 발행 시각 ${formatKST(body.published)}`};
+      });
+      setSnapshot({at:response.fetched_at_ms,rows});
+    }catch(e){setError(e instanceof Error?e.message:"최근 전송 조회 실패");}
+    finally{setLoading(false);}
+  }
+
+  return <details>
+    <summary>최근 전송 확인 · 최대 10건</summary>
+    <div className="schedule-actions">
+      <button type="button" disabled={loading} onClick={()=>void refresh()}>{loading?"조회 중…":"새로고침"}</button>
+      <span className="note" role="status">{snapshot?`조회 시각 ${formatKST(snapshot.at)} KST`:"새로고침을 누르면 PUBACK을 받은 메시지가 최신순으로 표시됩니다."}</span>
+    </div>
+    {error&&<p className="error" role="alert">{error}</p>}
+    {snapshot?.rows.length===0&&<p className="note">확인된 MQTT 메시지가 없습니다.</p>}
+    {snapshot?.rows.map((row,index)=><details key={`${row.topic}:${index}`} open={index===0}>
+      <summary>{row.label}</summary>
+      <p className="note">토픽 <code>{row.topic}</code></p>
+      <pre className="sample-json">{row.body}</pre>
+    </details>)}
+  </details>;
+});
 
 export function OperationsPanel({onActivity,renderMessages}:{onActivity:(text:string)=>void;renderMessages:(messages:Message[],vehicle:string,offset?:number)=>ReactNode}) {
   const [status,setStatus]=useState<OperationStatus|null>(null);
@@ -177,7 +215,7 @@ export function OperationsPanel({onActivity,renderMessages}:{onActivity:(text:st
       {focusNow&&<p className="context-note" role="status">집중 시간대 {focusNow.start}~{focusNow.end} · 목표 {focusNow.target_percent}% · 계획({focusNow.target_metric==="peak_10m"?"10분 피크":"구간 평균"}) {focusNow.window_planned_percent}% · 계획(현재 10분) {focusNow.planned_percent.toFixed(1)}% · <b>실제 운행 {focusNow.actual_percent}%</b> <InfoHint label="집중 시간대 비교" text="계획은 날짜별로 고정된 조정 일정의 동시 운행 비율, 실제 운행은 지금 운행 중인 차량 비율입니다."/></p>}
       {status?.live?.memory?.warning&&<p className="context-note" role="alert">메모리 경고 · {gib(status.live.memory.rss_bytes)} 사용 중(경고선 {gib(status.live.memory.warn_bytes)}, 상한 {gib(status.live.memory.limit_bytes)}). 운영 차량 수나 생성 Worker 수를 줄이거나 집중 시간대 목표를 낮추세요.</p>}
       {status?.live?.mqtt&&<p className="note">MQTT · 접속 {status.live.mqtt.connected_clients??0} · 현재 연결 {status.live.mqtt.active_clients??0} · 발행 {status.live.mqtt.publish_attempts??0} · PUBACK {status.live.mqtt.puback_count??0} · 미확인 {status.live.mqtt.unconfirmed_messages??0}</p>}
-      {live&&live.samples.length>0&&<details><summary>최근 전송 본문 표본 · 최대10건</summary><p className="note">본문 맨 앞의 vehicleId는 송신에 사용한 VIN입니다. 토픽: {live.samples[0].topic}</p><pre className="sample-json">{live.samples.map(s=>s.message).join("\n")}</pre></details>}
+      <RecentTransmissionsPanel/>
     </section>
 
     <section className="card"><div className="panel-heading"><h2>운영 설정</h2><InfoHint label="운영 설정" text="실행 중에는 고정됩니다. 실행 중에 바꾸고 ‘설정 적용(자동 재시작)’을 누르면 진행 중 운행을 마친 뒤 새 설정으로 자동 시작합니다."/></div>

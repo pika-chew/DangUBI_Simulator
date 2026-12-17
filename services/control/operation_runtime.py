@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+from collections import deque
 from datetime import date, timedelta
 import hashlib
 import heapq
@@ -29,10 +30,11 @@ from services.control.operation_plan import (MAX_OPERATION_VEHICLES, MIN_PARKING
 from services.control.traffic_focus import TrafficFocus, midnight_ms, window_at
 from services.control.registry import Registry
 from services.control.schedule_publisher import SchedulePublisher
-from services.control.vault_identity import topic_vehicle_id, vehicle_id_value
+from services.control.vault_identity import topic_vehicle_id
 
 RUN_ID = "ops-main"
 CHECKPOINT_SECONDS = 5
+RECENT_TRANSMISSIONS_LIMIT = 10
 # 1-A: 생성 Worker에 한 번 요청할 때 차량 한 대의 다음 메시지를 몇 건 받을지(2초 주기면 30초분).
 # 송신 시각은 바뀌지 않는다. 받은 메시지는 차량 대기열에서 각 메시지 시각까지 기다린다.
 OPERATION_PAGE_MESSAGES = 15
@@ -217,6 +219,8 @@ class OperationController:
         self.graceful = threading.Event()
         self.pause_request = threading.Event()
         self.live = {}
+        self._recent_lock = threading.Lock()
+        self._recent_transmissions = ("sim", deque(maxlen=RECENT_TRANSMISSIONS_LIMIT))
         self.pending = None          # 설정 변경 자동 재시작 대기(메모리 전용: 서버 재시작 시 실행하지 않음)
         self.focus_calendar = None
         self.graceful_reason = "사용자 정상 중단"
@@ -271,6 +275,15 @@ class OperationController:
                 "running": self.running(), "live": live, "registry": self.registry.summary(),
                 "recovery": None if self.running() else self.recovery(op), "pending_settings": self.pending_status(),
                 "totals": self.registry.operation_totals()}
+
+    def recent_transmissions(self):
+        """MQTT 확인 순서의 스냅샷. 토픽과 조회 응답은 요청 때만 만든다."""
+        with self._recent_lock:
+            prefix, recent = self._recent_transmissions
+            confirmed = tuple(recent)
+        return {"fetched_at_ms": time.time_ns() // 1_000_000,
+                "messages": [{"topic": f"{prefix}/{RUN_ID}/{topic_vehicle_id(alias)}/obd", "message": message.text}
+                             for alias, message in confirmed]}
 
     @staticmethod
     def effective_settings(op, at):
@@ -389,6 +402,8 @@ class OperationController:
             self.registry.reset_operation(start_ms, settings=self.effective_settings(op, op["virtual_checkpoint_ms"]))
             self.pending = None
             self.live = {}
+            with self._recent_lock:
+                self._recent_transmissions[1].clear()
 
     def manage_excluded(self, ids: list[int], *, delete: bool) -> int:
         with self.lock:
@@ -432,6 +447,9 @@ class OperationController:
             if not snapshots and settings_diff(previous_settings or {}, {"traffic_focus": requested_settings["traffic_focus"]}):
                 changes = {}
             self.registry.update_operation(state="running", settings=requested_settings, focus_changes=changes, error=None)
+            with self._recent_lock:
+                self._recent_transmissions = ((mqtt or {}).get("topic_prefix", "sim"),
+                                              deque(maxlen=RECENT_TRANSMISSIONS_LIMIT))
             self.thread.start()
 
     def pause(self, pause: bool):
@@ -475,7 +493,7 @@ class OperationController:
             window_end = anchor + int(settings.duration_cap_days * self.day_seconds * 1000)
         started = time.monotonic()
         seed = registry.seed()
-        result = {"processed_messages": 0, "payload_bytes": 0, "samples": [], "trip_count": 0, "microtrip_count": 0,
+        result = {"processed_messages": 0, "payload_bytes": 0, "trip_count": 0, "microtrip_count": 0,
                   "confirmed_messages": 0, "simulation_time_ms": 0, "recovered_trips": 0, "duplicate_risk_trips": 0}
         live = self.live = {"state": "running", "recovering": recovering, "virtual_anchor_ms": anchor, "result": result,
                             "vehicles": 0, "virtual_end_ms": window_end, "stopping": False, "stop_reason": None}
@@ -592,8 +610,11 @@ class OperationController:
             if command != "publish":
                 return
             message = fields["message"]
-            vehicle = alias_to_vehicle[fields["vehicle_id"]]
+            alias = fields["vehicle_id"]
+            vehicle = alias_to_vehicle[alias]
             confirm(vehicle, message_ty.pop(id(message)), message["ts"])
+            with self._recent_lock:
+                self._recent_transmissions[1].appendleft((alias, message))
 
         alias_to_vehicle = {}
         message_ty = {}
@@ -855,8 +876,6 @@ class OperationController:
             wire = with_vehicle_id(vs["alias"], body, published=time.time_ns()//1_000_000 if mqtt_mode else None)
             result["processed_messages"] += 1
             result["payload_bytes"] += wire.size
-            if len(result["samples"]) < 10:
-                result["samples"].append({"vehicle_alias": vehicle_id_value(vs["alias"]), "client_id": vs["client"], "topic": f"{(mqtt or {}).get('topic_prefix', 'sim')}/{RUN_ID}/{topic_vehicle_id(vs['alias'])}/obd", "message": wire.text[:2000]})
             if mqtt_mode:
                 message_ty[id(wire)] = ty
                 if not publisher.enqueue("publish", hard_gate, vehicle_id=vs["alias"], message=wire):

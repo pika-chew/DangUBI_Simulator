@@ -90,7 +90,18 @@ def test_regeneration_matches_operation_generator(tmp_path):
 
 
 @pytest.mark.skipif(not WORKER.is_file(), reason="Worker 필요")
-def test_crash_recovery_history_and_sent_messages_match(tmp_path):
+def test_crash_recovery_history_and_sent_messages_match(tmp_path, monkeypatch):
+    from services.control import operation_runtime
+
+    samples = []
+    encode = operation_runtime.with_vehicle_id
+
+    def capture(vehicle, body, **kwargs):
+        message = encode(vehicle, body, **kwargs)
+        samples.append(json.loads(message.text))
+        return message
+
+    monkeypatch.setattr(operation_runtime, "with_vehicle_id", capture)
     reg = registry(tmp_path)
     _, row = first_trip(reg)
     start_record(reg, row)
@@ -106,7 +117,6 @@ def test_crash_recovery_history_and_sent_messages_match(tmp_path):
     assert ops.wait(20)
     item = reg.history(1, 0, row["end_ms"] + 1)["trips"][0]
     assert item["status"] == "completed" and item["recoveries"] == 1 and item["resume_after_ms"] == row["end_ms"] - 5000
-    samples = [json.loads(s["message"]) for s in ops.live["result"]["samples"]]
     alias = reg.vehicles()["vehicles"][0]["pseudonym"]
     assert all(s.pop("vehicleId") == alias for s in samples)
     trip = reg.history_trip(1, row["trip_key"])

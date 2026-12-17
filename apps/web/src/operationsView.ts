@@ -21,7 +21,7 @@ export type OperationStatus={state:"stopped"|"running"|"pausing"|"paused"|"stopp
     stop_estimate_ms?:number|null;
     driving_now?:number;memory?:{rss_bytes:number;limit_bytes:number;warn_bytes:number;warning:boolean;limit_source?:"setting"|"default"|"container"}|null;focus?:{start:string;end:string;target_percent:number;target_metric?:FocusMetric;planned_percent:number;window_planned_percent:number;actual_percent:number}|null;
     mqtt?:Record<string,number|null>;result?:{processed_messages:number;confirmed_messages:number;trip_count:number;microtrip_count:number;
-      recovered_trips:number;payload_bytes:number;simulation_time_ms:number;samples:{vehicle_alias:string;client_id:string;topic:string;message:string}[]}};
+      recovered_trips:number;payload_bytes:number;simulation_time_ms:number}};
   registry:RegistrySummary;recovery?:{trips:number;settings:OperationSettings|null}|null;
   totals?:Record<OperationSettings["transport"],OperationTotals>;
   focus_schedule?:{date:string;pending:boolean;traffic_focus:TrafficFocus|null}[];

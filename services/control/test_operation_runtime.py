@@ -162,8 +162,7 @@ def test_recovery_then_graceful_stop_completes_trip(tmp_path):
     live = ops.live["result"]
     assert live["recovered_trips"] == 1 and live["trip_count"] == 1
     assert live["microtrip_count"] == 4  # 확인된 이후(b-4s..b-1s)만 다시 보냈다.
-    sample = json.loads(live["samples"][0]["message"])
-    assert list(sample)[0] == "vehicleId" and sample["vehicleId"] == reg.vehicles()["vehicles"][0]["pseudonym"]
+    assert ops.recent_transmissions()["messages"] == []  # dry run은 MQTT 수신 확인에 포함하지 않는다
     op = reg.operation()
     assert op["state"] == "stopped" and op["last_stop"] == "graceful"
     assert reg.summary()["status"]["ready"]["count"] == 1
@@ -344,6 +343,7 @@ def test_mqtt_uses_fixed_operation_topic_client_and_identity(tmp_path, fixture_p
     ops.start(settings, profile)
     if identity_mode == "legacy":
         assert wait_for(lambda: ops.live.get("result", {}).get("confirmed_messages", 0) >= 1)
+        assert "samples" not in ops.status()["live"]["result"]
         running_thread = ops.thread
         focus = TrafficFocus(windows=[{"start": "08:00", "end": "08:30", "target_percent": 55, "target_metric": "peak_10m"}])
         assert ops.schedule_focus(focus) == (day_of(row["end_ms"]) + timedelta(days=1)).isoformat()
@@ -364,6 +364,9 @@ def test_mqtt_uses_fixed_operation_topic_client_and_identity(tmp_path, fixture_p
     assert set(report["client_ids"]) == {"sim-ops-main-c001"}
     assert all(m["vehicleId"] == vehicle_id_value(alias) for m in report["messages"])
     assert all(type(m["published"]) is int and abs(time.time()*1000-m["published"]) < 30000 for m in report["messages"])
+    recent = ops.recent_transmissions()["messages"]
+    assert [json.loads(sample["message"]) for sample in recent] == report["messages"][::-1]
+    assert [sample["topic"] for sample in recent] == report["topics"][::-1]
     with sqlite3.connect(reg.path) as con:
         raw = con.execute("SELECT vin FROM vehicles").fetchone()[0]
     if identity_mode == "raw":
@@ -408,6 +411,7 @@ def test_trip_checkpoint_survives_stop_before_puback(tmp_path, fixture_profile):
         assert ops.wait(10)
         assert state(reg)[0] is not None
         assert reg.operation()["last_stop"] == "abnormal"
+        assert all(json.loads(sample["message"])["ty"] != 3 for sample in ops.recent_transmissions()["messages"])
     finally:
         if ops.running():
             ops.stop(force=True)
@@ -434,6 +438,9 @@ def test_operations_api_guards_and_dry_run_cycle(tmp_path, monkeypatch):
                                    "max_clients": 500, "max_duration_seconds": 2592600, "max_messages": 1000000}), encoding="utf-8")
     monkeypatch.setattr(control, "MQTT_PROFILE", profile)
     with TestClient(control.app) as c:
+        recent = c.get("/api/operations/recent-transmissions")
+        assert recent.status_code == 200 and recent.headers["Cache-Control"] == "no-store"
+        assert recent.json()["messages"] == [] and recent.json()["fetched_at_ms"] > 0
         assert c.post("/api/operations/start", json={"settings": {"transport": "mqtt"}}).status_code == 409  # 송신 확인 필요
         blocked = c.post("/api/operations/start", json={"settings": {"transport": "mqtt"}, "confirm_mqtt": True})
         assert blocked.status_code == 409 and "Vault" in blocked.json()["detail"]  # 테스트 발급기는 외부 브로커 불가
@@ -652,13 +659,18 @@ def test_raw_vin_mqtt_pause_resume_end_trip_and_history_identity(tmp_path, fixtu
     assert report["received"] == ops.live["result"]["confirmed_messages"]  # 발행 = PUBACK 확인
     assert set(report["topics"]) == {f"{profile['topic_prefix']}/ops-main/{raw}/obd"}
     assert all(m["vehicleId"] == raw for m in report["messages"])  # 보고서는 Go map이라 키가 정렬되어 순서는 아래 실제 본문으로 확인
-    assert ops.live["result"]["samples"] and all(list(json.loads(s["message"])) == ["vehicleId", "ty", "published", "ts", "pld"] for s in ops.live["result"]["samples"])
+    recent = ops.recent_transmissions()["messages"]
+    assert len(recent) == 10
+    assert [json.loads(sample["message"]) for sample in recent] == report["messages"][-10:][::-1]
+    assert all(list(json.loads(sample["message"])) == ["vehicleId", "ty", "published", "ts", "pld"] for sample in recent)
     trip = reg.history_trip(1, row["trip_key"])
     assert trip["vehicleId"] == raw and trip["identity_recorded"]
     page = regenerate(trip, WORKER, None, None, 0, 100)
     assert page["vehicleId"] == raw and not any("송신 식별자 기록이 없어" in w for w in page["warnings"])
     assert [m["ts"] for m in page["messages"]] == [m["ts"] for m in mine[:-1]]
     assert page["trip"]["pld"] == mine[-1]["pld"]  # 조회 재생성 = 실제 전송
+    ops.reset(row["start_ms"])
+    assert ops.recent_transmissions()["messages"] == []
 
 
 def test_operation_client_group_separates_servers(monkeypatch):

@@ -853,6 +853,11 @@ def operations_status():
     return operation().status()
 
 
+@app.get("/api/operations/recent-transmissions")
+def operations_recent_transmissions():
+    return JSONResponse(operation().recent_transmissions(), headers={"Cache-Control": "no-store"})
+
+
 @app.get("/api/operations/events")
 def operations_events(limit: int = Query(default=50, ge=1, le=200)):
     return {"events": registry().events(limit)}
