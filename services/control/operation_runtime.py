@@ -25,8 +25,9 @@ from services.control.generation_session import GenerationFailure
 from services.control.memory_budget import memory_limit_info, total_rss, warn_bytes
 from services.control.message_codec import with_vehicle_id
 from services.control.mqtt_bridge import MQTTBridge, MQTTFailure, mqtt_destination
-from services.control.operation_plan import (MAX_OPERATION_VEHICLES, MIN_PARKING_MS, PLAN_VERSION, FocusPlanner, OperationFocusCalendar,
-                                             OperationSettings, day_of, day_trips, focus_on_date, trip_row, upcoming, vehicle_key)
+from services.control.operation_plan import (DAILY_SETTING_KEYS, MAX_OPERATION_VEHICLES, MIN_PARKING_MS, PLAN_VERSION,
+                                             TRIP_SETTING_KEYS, FocusPlanner, OperationFocusCalendar, OperationSettings,
+                                             change_date, day_of, day_trips, focus_on_date, trip_row, upcoming, vehicle_key)
 from services.control.traffic_focus import TrafficFocus, midnight_ms, window_at
 from services.control.registry import Registry
 from services.control.schedule_publisher import SchedulePublisher
@@ -50,6 +51,7 @@ SETTING_LABELS = {"transport": "전송 방식", "interval_ms": "Microtrip 주기
                   "day_off_probability": "하루 미운행 확률", "weekend_activity_probability": "주말 운행 참여 확률",
                   "anomaly_events_per_hour": "이상 이벤트 후보 빈도", "anomaly_intensity": "이상 이벤트 강도", "generation_workers": "생성 Worker",
                   "traffic_focus": "운행 집중 시간대", "schedule_version": "운행 일정 방식"}
+LIVE_SETTING_KEYS = {*DAILY_SETTING_KEYS, *TRIP_SETTING_KEYS, "traffic_focus"}
 
 
 def settings_diff(saved: dict, requested: dict) -> list[str]:
@@ -183,14 +185,14 @@ class OperationGenerator:
                     initial["coolant_c"] = 20 + (initial["coolant_c"] - 20) * math.exp(-(a - cursor["last_end"]) / 7200000)
             cursor.update(key=key, initial=initial)
         initial = cursor["initial"]
-        return dict(start_ms=a, end_ms=b, from_ms=row["observed_start_ms"], until_ms=b, interval_ms=self.settings.interval_ms,
+        options = row.get("trip_options") or {key: getattr(self.settings, key) for key in TRIP_SETTING_KEYS}
+        return dict(start_ms=a, end_ms=b, from_ms=row["observed_start_ms"], until_ms=b,
                     include_em=True, offset=offset, limit=limit, tid=row["tid"],
                     seed=int(hashlib.sha256(f"{self.seed}|{key}".encode()).hexdigest()[:7], 16), profile=row["road_profile"],
                     lat=initial["lat"], lon=initial["lon"], odometer_m=initial["odometer_m"],
                     continuity=dict(vehicle_seed=int(hashlib.sha256(f"{self.seed}|{vehicle}".encode()).hexdigest()[:7], 16),
                                     coolant_c=initial["coolant_c"], heading_rad=initial["heading_rad"]),
-                    force_end=False, anomaly_eligible=cursor["anomaly"],
-                    anomaly_events_per_hour=self.settings.anomaly_events_per_hour, anomaly_intensity=self.settings.anomaly_intensity)
+                    force_end=False, anomaly_eligible=cursor["anomaly"], **options)
 
     def _result(self, vehicle, key, offset, output):
         cursor = self.cursors[vehicle]
@@ -262,7 +264,11 @@ class OperationController:
             return None
         op = op or self.registry.operation()
         saved = snapshots[0]["trip"].get("settings", op["settings"])
-        return {"trips": len(snapshots), "settings": {"vehicle_count": None, "schedule_version": PLAN_VERSION, **saved} if saved else None}
+        if saved:
+            live = self.effective_settings(op, op["virtual_checkpoint_ms"]) or saved
+            saved = {"vehicle_count": None, "schedule_version": PLAN_VERSION, **saved,
+                     **{key: live[key] for key in LIVE_SETTING_KEYS if key in live}}
+        return {"trips": len(snapshots), "settings": saved}
 
     def status(self):
         op = self.registry.operation()
@@ -272,6 +278,8 @@ class OperationController:
         return {**{k: op[k] for k in ("state", "last_stop", "stop_reason", "error", "virtual_checkpoint_ms", "window_end_ms", "reset_start_ms", "session_started_at")},
                 "settings": settings, "focus_schedule": [{"date": key, "pending": at is None or key > day_of(at).isoformat(),
                                                           "traffic_focus": op["focus_changes"][key]} for key in sorted(op["focus_changes"])],
+                "settings_schedule": [{"date": key, "settings": op["schedule_changes"][key]}
+                                      for key in sorted(op["schedule_changes"]) if at is None or key > day_of(at).isoformat()],
                 "running": self.running(), "live": live, "registry": self.registry.summary(),
                 "recovery": None if self.running() else self.recovery(op), "pending_settings": self.pending_status(),
                 "totals": self.registry.operation_totals()}
@@ -291,37 +299,56 @@ class OperationController:
             return None
         settings = dict(op["settings"])
         if at is not None:
-            settings["traffic_focus"] = focus_on_date(settings.get("traffic_focus"), op["focus_changes"], day_of(at))
+            day = day_of(at)
+            schedule_date = change_date(op["schedule_changes"], day)
+            if schedule_date:
+                settings.update(op["schedule_changes"][schedule_date])
+            settings["traffic_focus"] = focus_on_date(settings.get("traffic_focus"), op["focus_changes"], day)
         return settings
 
     def schedule_focus(self, focus: TrafficFocus | None):
         """이미 평가한 차량 일정을 보존하며 다음 날짜의 집중 설정을 등록한다."""
         with self.lock:
-            calendar = self.focus_calendar
-            if not self.running() or calendar is None or self.graceful.is_set() or self.job.stop_requested:
-                raise RuntimeError("상시 운영 준비가 끝나고 정상 실행 중일 때 집중 설정을 예약할 수 있습니다.")
-            op = self.registry.operation()
-            at = self.focus_clock()
-            value = focus.model_dump() if focus else None
-            requested = {"traffic_focus": value}
-            if calendar.changes:
-                last = {"traffic_focus": calendar.changes[max(calendar.changes)]}
-            else:
-                last = self.effective_settings(op, at)
-            if not settings_diff(last, requested):
-                raise RuntimeError("운영에 등록된 마지막 집중 설정과 같습니다.")
-            with calendar.lock:
-                frontier = max(day_of(at), calendar.planned_through)
-                day = frontier + timedelta(days=1)
-                end = self.live["virtual_end_ms"]
-                if midnight_ms(day) >= end:
+            return self._save_live_settings(self.registry.operation(), {"traffic_focus": focus.model_dump() if focus else None})
+
+    def _save_live_settings(self, op, requested):
+        """제어 잠금 안에서 DB와 실행 중 일정·생성 설정을 함께 갱신한다."""
+        calendar = self.focus_calendar
+        if not self.running() or calendar is None or self.graceful.is_set() or self.job.stop_requested:
+            raise RuntimeError("상시 운영 준비가 끝나고 정상 실행 중일 때 설정을 적용할 수 있습니다.")
+        at = self.focus_clock()
+        desired = self.effective_settings(op, at)
+        schedules, focuses = calendar.schedule_changes, calendar.changes
+        if schedules:
+            desired.update(schedules[max(schedules)])
+        if focuses:
+            desired["traffic_focus"] = focuses[max(focuses)]
+        changed = {key: value for key, value in requested.items() if settings_diff(desired, {key: value})}
+        if not changed:
+            raise RuntimeError("운영에 등록된 마지막 설정과 같습니다.")
+        daily = {key: changed[key] for key in DAILY_SETTING_KEYS if key in changed}
+        trip = {key: changed[key] for key in TRIP_SETTING_KEYS if key in changed}
+        date_key = None
+        with calendar.lock:
+            if daily or "traffic_focus" in changed:
+                day = max(day_of(self.focus_clock()), calendar.planned_through) + timedelta(days=1)
+                if midnight_ms(day) >= self.live["virtual_end_ms"]:
                     raise RuntimeError("남은 운영 기간에 적용 가능한 날짜가 없습니다. 이미 계산된 일정과 운영 종료일을 확인하세요.")
-                key = day.isoformat()
-                changes = {when: saved for when, saved in calendar.changes.items() if when < key}
-                changes[key] = value
-                self.registry.save_focus_changes(changes, key)
-                calendar.changes = changes
-        return key
+                date_key = day.isoformat()
+                if daily:
+                    schedules = {when: saved for when, saved in schedules.items() if when < date_key}
+                    schedules[date_key] = {key: daily.get(key, desired[key]) for key in DAILY_SETTING_KEYS}
+                if "traffic_focus" in changed:
+                    focuses = {when: saved for when, saved in focuses.items() if when < date_key}
+                    focuses[date_key] = changed["traffic_focus"]
+            event = "focus_scheduled" if changed.keys() == {"traffic_focus"} else "live_settings_applied"
+            self.registry.save_live_settings(op["settings"] | trip, schedules, focuses, date_key,
+                                             [SETTING_LABELS[key] for key in changed], event)
+            self.trip_options = {key: trip.get(key, op["settings"][key]) for key in TRIP_SETTING_KEYS}
+            calendar.schedule_changes, calendar.changes = schedules, focuses
+            if date_key:
+                calendar.forget_planners_from(date_key)
+        return date_key
 
     def pending_status(self):
         pending = self.pending
@@ -329,8 +356,8 @@ class OperationController:
             return None
         return {k: pending[k] for k in ("state", "changed", "reason", "requested_at")} | {"settings": pending["settings"].model_dump()}
 
-    def apply_settings(self, settings: OperationSettings, mqtt=None):
-        """실행 중 설정 변경: 정상 중단(진행 운행 마무리) 뒤 새 설정으로 자동 시작한다."""
+    def apply_settings(self, settings: OperationSettings, mqtt=None, *, live_only=False):
+        """일정·생성 설정은 현재 연결에서 적용하고, 실행 구성 변경은 정상 중단 뒤 재시작한다."""
         with self.lock:
             if not self.running():
                 raise RuntimeError("실행 중인 상시 운영이 없습니다. 설정을 바꾼 뒤 운영 시작을 누르세요.")
@@ -340,18 +367,18 @@ class OperationController:
                 raise RuntimeError("이미 설정 변경을 기다리는 중입니다. 취소한 뒤 다시 요청하세요.")
             op = self.registry.operation()
             current = self.effective_settings(op, self.live.get("virtual_now_ms") or op["virtual_checkpoint_ms"]) or {}
-            changed = settings_diff(current, settings.model_dump())
-            if not changed:
-                raise RuntimeError("현재 운영 설정과 같습니다.")
-            if changed != [SETTING_LABELS["traffic_focus"]]:
-                self.pending = {"settings": settings, "mqtt": mqtt, "changed": changed, "state": "waiting", "reason": None,
-                                "requested_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
-                thread = self.thread
-                self.graceful_reason = "설정 변경 적용을 위한 정상 중단"
-                self.graceful.set()
-        if changed == [SETTING_LABELS["traffic_focus"]]:
-            self.schedule_focus(settings.traffic_focus)
-            return
+            requested = settings.model_dump()
+            cold = {key: value for key, value in requested.items() if key not in LIVE_SETTING_KEYS}
+            if not settings_diff(current, cold):
+                return self._save_live_settings(op, {key: value for key, value in requested.items() if key in LIVE_SETTING_KEYS})
+            if live_only:
+                raise RuntimeError("연결이나 실행 구성 설정은 정상 중단 후 적용해야 합니다.")
+            changed = settings_diff(current, requested)
+            self.pending = {"settings": settings, "mqtt": mqtt, "changed": changed, "state": "waiting", "reason": None,
+                            "requested_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+            thread = self.thread
+            self.graceful_reason = "설정 변경 적용을 위한 정상 중단"
+            self.graceful.set()
         self.registry.add_event("settings_change", {"changed": changed})
         threading.Thread(target=self._restart_after, args=(thread,), name="operation-restart", daemon=True).start()
 
@@ -369,11 +396,14 @@ class OperationController:
             pending["state"] = "starting"
         try:
             settings = pending["settings"]
+            op = self.registry.operation()
+            effective = self.effective_settings(op, op["virtual_checkpoint_ms"]) or {}
+            unchanged = {key: effective[key] for key in DAILY_SETTING_KEYS
+                         if key in effective and SETTING_LABELS[key] not in pending["changed"]}
             if SETTING_LABELS["traffic_focus"] not in pending["changed"]:
-                op = self.registry.operation()
-                effective = self.effective_settings(op, op["virtual_checkpoint_ms"])
-                focus = effective.get("traffic_focus") if effective else None
-                settings = settings.model_copy(update={"traffic_focus": TrafficFocus.model_validate(focus) if focus else None})
+                focus = effective.get("traffic_focus")
+                unchanged["traffic_focus"] = TrafficFocus.model_validate(focus) if focus else None
+            settings = settings.model_copy(update=unchanged)
             self.start(settings, pending["mqtt"], from_restart=True)
         except Exception as error:  # 시작 거절 사유를 그대로 보여 준다.
             with self.lock:
@@ -422,6 +452,7 @@ class OperationController:
             previous = self.registry.operation()
             snapshots = self.registry.recovery_trips()
             requested_settings = settings.model_dump()
+            previous_settings = self.effective_settings(previous, previous["virtual_checkpoint_ms"])
             worker_hash = hashlib.sha256(Path(self.worker).read_bytes()).hexdigest()
             destination = mqtt_destination(mqtt)
             for vehicle in snapshots:
@@ -429,7 +460,9 @@ class OperationController:
                 saved_settings = trip.get("settings", previous["settings"])
                 if not saved_settings:
                     raise RuntimeError(f"복구 대기 운행 {len(snapshots):,}건의 당시 설정 기록이 없어 이어 보낼 수 없습니다.")
-                different = settings_diff(saved_settings, requested_settings)
+                baseline = saved_settings | {key: previous_settings[key] for key in LIVE_SETTING_KEYS
+                                             if previous_settings and key in previous_settings}
+                different = settings_diff(baseline, requested_settings)
                 if different:
                     raise RuntimeError(f"복구 대기 운행 {len(snapshots):,}건은 비정상 종료 때 보내던 운행이라 당시 설정으로만 이어 보낼 수 있습니다. "
                                        f"다른 항목: {', '.join(different)}. 화면의 '당시 설정 불러오기'로 맞춘 뒤 시작하세요.")
@@ -440,13 +473,21 @@ class OperationController:
             self.graceful_reason = "사용자 정상 중단"
             self.job = OperationJob()
             self.focus_calendar = None
+            self.trip_options = {key: requested_settings[key] for key in TRIP_SETTING_KEYS}
             self.live = {"state": "starting"}
             self.thread = threading.Thread(target=self._run, args=(settings, mqtt, self.job, worker_hash), name="operation", daemon=True)
-            previous_settings = self.effective_settings(previous, previous["virtual_checkpoint_ms"])
             changes = previous["focus_changes"]
+            schedules = previous["schedule_changes"]
             if not snapshots and settings_diff(previous_settings or {}, {"traffic_focus": requested_settings["traffic_focus"]}):
                 changes = {}
-            self.registry.update_operation(state="running", settings=requested_settings, focus_changes=changes, error=None)
+            elif changes:
+                requested_settings["traffic_focus"] = previous["settings"]["traffic_focus"]
+            if not snapshots and settings_diff(previous_settings or {}, {k: requested_settings[k] for k in DAILY_SETTING_KEYS}):
+                schedules = {}
+            elif schedules:
+                requested_settings.update({key: previous["settings"][key] for key in DAILY_SETTING_KEYS})
+            self.registry.update_operation(state="running", settings=requested_settings, focus_changes=changes,
+                                           schedule_changes=schedules, error=None)
             with self._recent_lock:
                 self._recent_transmissions = ((mqtt or {}).get("topic_prefix", "sim"),
                                               deque(maxlen=RECENT_TRANSMISSIONS_LIMIT))
@@ -482,7 +523,8 @@ class OperationController:
         wall = int(self.clock() * 1000)
         fresh = op["virtual_checkpoint_ms"] is None
         anchor = wall if fresh else int(op["virtual_checkpoint_ms"])
-        planner = OperationFocusCalendar(settings, registry.seed(), registry, op["focus_changes"])
+        planner = OperationFocusCalendar(OperationSettings.model_validate(op["settings"]), registry.seed(), registry,
+                                         op["focus_changes"], op["schedule_changes"], op["planned_through"])
         if fresh:
             # 초기화로 지정한 날짜 또는 실제 날짜의 가장 이른 출발 시각부터 시작한다.
             start_reference = wall if op["reset_start_ms"] is None else op["reset_start_ms"]
@@ -535,10 +577,13 @@ class OperationController:
             trip = info["trip"]
             if trip:
                 # 비정상 종료 때 진행 중이던 운행: 같은 운행을 확인된 메시지 다음부터 다시 보낸다.
-                row = trip_row(vehicle, trip["a"], trip["b"], trip["profile"], settings.interval_ms, resume_after_ms=info["confirmed_ts"])
+                saved = trip.get("settings", settings_snapshot)
+                options = {key: saved.get(key, settings_snapshot[key]) for key in TRIP_SETTING_KEYS}
+                row = trip_row(vehicle, trip["a"], trip["b"], trip["profile"], options["interval_ms"],
+                               resume_after_ms=info["confirmed_ts"])
                 if row["trip_key"] != trip["key"]:
                     raise GenerationFailure("복구할 운행 키가 일치하지 않습니다.")
-                row.update(recovered=True, initial=trip["initial"])
+                row.update(recovered=True, initial=trip["initial"], trip_options=options)
                 generator.remember(row)
                 # 복구 운행은 이미 수신 측에 일부가 갔으므로 정상 중단 때도 끝까지 보낸다.
                 vs["active_key"] = row["trip_key"]
@@ -563,6 +608,9 @@ class OperationController:
                     return
                 if row["end_ms"] > window_end:
                     continue
+                options = self.trip_options
+                row["trip_options"] = options
+                row["interval_ms"] = options["interval_ms"]
                 generator.remember(row)
                 yield row
 
@@ -652,9 +700,28 @@ class OperationController:
 
         def trip_record(vehicle, row):
             """비정상 종료 뒤 같은 운행을 다시 만들 근거(registry.save_trip_start 입력)."""
+            daily = planner.for_day(day_of(row["start_ms"]), seal=False).settings
+            snapshot = settings_snapshot | {key: getattr(daily, key) for key in DAILY_SETTING_KEYS} | row["trip_options"]
+            snapshot["traffic_focus"] = daily.traffic_focus.model_dump() if daily.traffic_focus else None
             return {"key": row["trip_key"], "a": row["start_ms"], "b": row["end_ms"],
                     "profile": row["road_profile"], "initial": generator.cursors[vehicle]["initial"], "worker_hash": worker_hash,
-                    "alias": vstates[vehicle]["alias"], "destination": destination, "settings": settings_snapshot}
+                    "alias": vstates[vehicle]["alias"], "destination": destination, "settings": snapshot}
+
+        def prepare_trip_start(vehicle, row):
+            """전송 전 첫 페이지가 이전 설정으로 준비됐다면 새 설정으로 다시 만든다."""
+            if row.get("recovered"):
+                return True
+            with self.lock:
+                options = self.trip_options
+            if options == row["trip_options"]:
+                return True
+            vs = vstates[vehicle]
+            if vs.get("prerecorded") == row["trip_key"]:
+                registry.discard_trip_starts([(vs["info"]["id"], row["trip_key"])])
+                vs["prerecorded"] = None
+            row["trip_options"] = options
+            row["interval_ms"] = options["interval_ms"]
+            return False
 
         def prerecord(pairs):
             """A: 새 운행 첫 페이지 묶음을 받았을 때 그 운행들의 시작 기록을 커밋 1번으로 남긴다(첫 메시지 전 기록 유지).
@@ -903,6 +970,7 @@ class OperationController:
                     "due_offset": lambda ts: ts - anchor, "measurement_start_ms": anchor,
                     "page_messages": OPERATION_PAGE_MESSAGES,
                     "prefetch_ms": OPERATION_FIRST_PAGE_LEAD_MS, "on_first_pages": prerecord,
+                    "on_trip_start": prepare_trip_start,
                     **operation_queue_budget(max(vehicle_limit, len(vstates)), settings.generation_workers)}
             generation = GenerationPool(self.worker, job, _Manager(), settings.generation_workers)
             if mqtt_mode:

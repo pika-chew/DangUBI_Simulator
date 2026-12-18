@@ -164,6 +164,10 @@ class Registry:
                 con.execute("ALTER TABLE operation ADD COLUMN reset_start_ms INTEGER")
             if "focus_changes" not in columns:
                 con.execute("ALTER TABLE operation ADD COLUMN focus_changes TEXT NOT NULL DEFAULT '{}'")
+            if "schedule_changes" not in columns:
+                con.execute("ALTER TABLE operation ADD COLUMN schedule_changes TEXT NOT NULL DEFAULT '{}'")
+            if "planned_through" not in columns:
+                con.execute("ALTER TABLE operation ADD COLUMN planned_through TEXT")
             if "wire_identity" not in {row["name"] for row in con.execute("PRAGMA table_info(trip_history)")}:
                 con.execute("ALTER TABLE trip_history ADD COLUMN wire_identity TEXT")
             if "vault_issued" not in {row["name"] for row in con.execute("PRAGMA table_info(vehicles)")}:
@@ -319,6 +323,7 @@ class Registry:
         data = dict(row)
         data["settings"] = json.loads(data["settings"]) if data["settings"] else None
         data["focus_changes"] = json.loads(data["focus_changes"])
+        data["schedule_changes"] = json.loads(data["schedule_changes"])
         return data
 
     def operation_totals(self) -> dict:
@@ -326,20 +331,24 @@ class Registry:
             return {row["transport"]: dict(row) for row in con.execute("SELECT * FROM operation_totals")}
 
     def update_operation(self, **fields):
-        allowed = {"state", "settings", "virtual_checkpoint_ms", "window_end_ms", "reset_start_ms", "last_stop", "stop_reason", "error", "session_started_at", "focus_changes"}
+        allowed = {"state", "settings", "virtual_checkpoint_ms", "window_end_ms", "reset_start_ms", "last_stop", "stop_reason",
+                   "error", "session_started_at", "focus_changes", "schedule_changes", "planned_through"}
         if set(fields) - allowed:
             raise RegistryError("알 수 없는 운영 상태 항목입니다.")
         if "settings" in fields and fields["settings"] is not None:
             fields["settings"] = json.dumps(fields["settings"], ensure_ascii=False)
         if "focus_changes" in fields:
             fields["focus_changes"] = json.dumps(fields["focus_changes"])
+        if "schedule_changes" in fields:
+            fields["schedule_changes"] = json.dumps(fields["schedule_changes"])
         with self.connect() as con:
             con.execute(f"UPDATE operation SET {', '.join(f'{k}=?' for k in fields)}, updated_at=? WHERE id=1", (*fields.values(), now()))
 
-    def save_focus_changes(self, changes: dict, effective_date: str):
+    def save_live_settings(self, settings, schedule_changes, focus_changes, effective_date, changed, event):
         with self.connect() as con:
-            con.execute("UPDATE operation SET focus_changes=?, updated_at=? WHERE id=1", (json.dumps(changes), now()))
-            self.event(con, "focus_scheduled", {"effective_date": effective_date})
+            con.execute("UPDATE operation SET settings=?, schedule_changes=?, focus_changes=?, updated_at=? WHERE id=1",
+                        (json.dumps(settings), json.dumps(schedule_changes), json.dumps(focus_changes), now()))
+            self.event(con, event, {"effective_date": effective_date, "changed": changed})
 
     def reset_operation(self, start_ms: int, *, settings=None):
         """명부와 설정은 보존하고 실행 진행·운행 이력을 한 트랜잭션에서 비운다."""
@@ -356,7 +365,8 @@ class Registry:
             ).rowcount
             con.execute("""UPDATE operation SET virtual_checkpoint_ms=NULL, window_end_ms=NULL,
                 last_stop=NULL, stop_reason=NULL, error=NULL, session_started_at=NULL,
-                reset_start_ms=?, focus_changes='{}', settings=COALESCE(?, settings), updated_at=? WHERE id=1""",
+                reset_start_ms=?, focus_changes='{}', schedule_changes='{}', planned_through=NULL,
+                settings=COALESCE(?, settings), updated_at=? WHERE id=1""",
                         (start_ms, json.dumps(settings) if settings is not None else None, stamp))
             con.execute("UPDATE meta SET value=? WHERE key='history_since'", (stamp,))
             con.execute("""UPDATE operation_totals SET generated=0, confirmed=0, trips=0, microtrips=0,

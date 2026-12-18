@@ -52,6 +52,7 @@ class BoundedSchedule:
         self.lead=max(0,int(data.get("prefetch_ms",2000)))
         # 새 운행 첫 페이지를 받은 뒤 호출: [(차량, trip_key)]. 상시 운영은 운행 시작 기록을 묶어 남긴다.
         self.on_first_pages=data.get("on_first_pages")
+        self.on_trip_start=data.get("on_trip_start")
         self.closed=False
         self.states={};self.busy={};self.inflight={};self.heads=[];self.ready=[[] for _ in pool.sessions]
         self.owner_counts=[0 for _ in pool.sessions]
@@ -106,8 +107,9 @@ class BoundedSchedule:
         return None
     def advance(self,s):
         s["trip"]=None if s.get("retired") else next(s["trips"],None);s["offset"]=0;s["more"]=True
+        s["started"]=False
         if s["trip"]:
-            t=s["trip"];interval=self.data["config"]["interval_ms"]
+            t=s["trip"];interval=t.get("interval_ms",self.data["config"]["interval_ms"])
             if "plan_after_ms" in t:
                 s["due"]=t["plan_after_ms"]
                 return
@@ -224,10 +226,19 @@ class BoundedSchedule:
             elif s["queue"]:
                 message,synthetic,size=s["queue"][0]
                 if not self.gate(self.due_offset(message["ts"])):return
+                if not s["started"]:
+                    if self.on_trip_start and not self.on_trip_start(s["vehicle"],s["trip"]):
+                        for _,_,queued_size in s["queue"]:
+                            self.queued_count-=1;self.queued_bytes-=queued_size
+                        s["queue"].clear()
+                        s.update(offset=0,more=True,due=s["trip"]["start_ms"],next_due=None)
+                        self.track(s);self.account()
+                        continue
+                    s["started"]=True
                 s["queue"].popleft();self.queued_count-=1;self.queued_bytes-=size;self.stats["emitted_messages"]+=1;self.consuming_bytes=size;self.consuming_count=1;self.account()
                 if s["queue"]:s["due"]=s["queue"][0][0]["ts"]
                 elif not s["more"]:self.advance(s)
-                else:s["due"]=s.get("next_due") or message["ts"]+self.data["config"]["interval_ms"]
+                else:s["due"]=s.get("next_due") or message["ts"]+s["trip"].get("interval_ms",self.data["config"]["interval_ms"])
                 self.track(s)
                 if self.include_boundaries:yield message["ts"],1,s["vehicle"],message,synthetic
                 else:yield message["ts"],s["vehicle"],message,synthetic

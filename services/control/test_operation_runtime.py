@@ -376,6 +376,100 @@ def test_mqtt_uses_fixed_operation_topic_client_and_identity(tmp_path, fixture_p
 
 
 @pytest.mark.skipif(not WORKER.is_file(), reason="Worker 필요")
+def test_live_settings_keep_mqtt_socket_and_refresh_prefetched_trip(tmp_path, fixture_profile, monkeypatch):
+    from fastapi.testclient import TestClient
+    from services.control import operation_plan
+    from services.control.test_app import control
+
+    reg = registry(tmp_path, count=2)
+    anchor = int(datetime(2026, 11, 24, 12, tzinfo=KST).timestamp() * 1000)
+    starts = {vehicle_key(1): anchor, vehicle_key(2): anchor + 5000}
+    ends = {vehicle_key(1): anchor + 8000, vehicle_key(2): anchor + 9000}
+
+    def trips(settings, seed, vehicle, fixed, day, planner=None):
+        if planner:
+            planner.for_day(day)
+        return [(starts[vehicle], ends[vehicle], "urban")] if day == DAY else []
+
+    monkeypatch.setattr(operation_plan, "day_trips", trips)
+    settings = OperationSettings(transport="mqtt", interval_ms=1000, client_count=1)
+    reg.update_operation(last_stop="graceful", virtual_checkpoint_ms=anchor, settings=settings.model_dump())
+    profile = json.loads(fixture_profile.read_text(encoding="utf-8"))
+    profile.update(execution_profile="operations", max_connecting=10, enabled=True, contract_reviewed=True)
+    ops = controller(reg, clock=lambda: anchor / 1000)
+    monkeypatch.setattr(control, "_OPERATION", ops)
+    ops.start(settings, profile)
+    try:
+        assert wait_for(lambda: ops.live.get("result", {}).get("confirmed_messages", 0) >= 1 and state(reg, 2)[0], 4)
+        assert json.loads(state(reg, 2)[0])["settings"]["interval_ms"] == 1000
+        assert ops.live["result"]["confirmed_messages"] < 5
+        session = ops.thread, ops.job
+        update = settings.model_copy(update={"interval_ms": 2000, "anomaly_events_per_hour": 30, "anomaly_intensity": "high",
+                                             "day_off_probability": 0.6})
+        api = TestClient(control.app)
+        payload = {"settings": update.model_dump()}
+        cold = api.post("/api/operations/settings/live", json={"settings": payload["settings"] | {"client_count": 2}})
+        assert cold.status_code == 409
+        applied = api.post("/api/operations/settings/live", json=payload)
+        assert applied.status_code == 202, applied.text
+        assert applied.json()["effective_date"] == (DAY + timedelta(days=1)).isoformat()
+        assert (ops.thread, ops.job) == session and not ops.graceful.is_set()
+        assert wait_for(lambda: ops.live["result"]["confirmed_messages"] == 12, 20), ops.live
+        assert (ops.thread, ops.job) == session and ops.live["mqtt"]["reconnect_count"] == 0
+    finally:
+        ops.stop()
+        assert ops.wait(20)
+    Path(str(fixture_profile) + ".done").touch()
+    report_path = Path(str(fixture_profile) + ".report")
+    assert wait_for(report_path.is_file, 10)
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["connections"] == report["unique_clients"] == 1
+    by_tid = {tid: [msg for msg in report["messages"] if msg["pld"]["tid"] == tid]
+              for tid in {msg["pld"]["tid"] for msg in report["messages"]}}
+    microtrips = sorted([msg["ts"] for msg in group if msg["ty"] == 4] for group in by_tid.values())
+    assert microtrips == [list(range(anchor, anchor + 8000, 1000)), [anchor + 5000, anchor + 7000]]
+    assert sum(msg["ty"] == 3 for msg in report["messages"]) == 2
+    with reg.connect() as con:
+        snapshots = [json.loads(row[0]) for row in con.execute(
+            "SELECT s.settings FROM trip_history h JOIN trip_settings s ON h.settings_id=s.id ORDER BY h.vehicle_id")]
+    assert [(s["interval_ms"], s["anomaly_events_per_hour"], s["anomaly_intensity"]) for s in snapshots] == [
+        (1000, 2, "medium"), (2000, 30, "high")]
+
+
+@pytest.mark.skipif(not WORKER.is_file(), reason="Worker 필요")
+def test_recovery_uses_each_trip_settings_after_live_changes(tmp_path):
+    reg = registry(tmp_path, count=2)
+    start = int(datetime(2026, 11, 24, 12, tzinfo=KST).timestamp() * 1000)
+    end = start + 5000
+    changed = SETTINGS.model_copy(update={"interval_ms": 2000, "anomaly_events_per_hour": 30, "anomaly_intensity": "high"})
+    rows = []
+    for vehicle, settings in enumerate((SETTINGS, changed), 1):
+        row = trip_row(vehicle_key(vehicle), start, end, "urban", settings.interval_ms)
+        reg.save_trip_start(vehicle, {"key": row["trip_key"], "a": start, "b": end, "profile": "urban",
+                                      "initial": dict(INITIAL_STATE), "settings": settings.model_dump()})
+        rows.append(row)
+    reg.save_confirmed({1: start, 2: start})
+    reg.update_operation(last_stop="abnormal", virtual_checkpoint_ms=end - 2000, settings=changed.model_dump())
+    emitted = {row["tid"]: [] for row in rows}
+
+    def capture(message):
+        if message["ty"] == 4:
+            emitted[message["pld"]["tid"]].append(message["ts"])
+        return validate(message)
+
+    ops = OperationController(reg, WORKER, capture, clock=lambda: (end - 2000) / 1000)
+    assert ops.recovery()["settings"] == changed.model_dump()
+    ops.start(changed)
+    try:
+        assert wait_for(lambda: ops.live.get("result", {}).get("confirmed_messages") == 8)
+        assert emitted[rows[0]["tid"]] == list(range(start + 1000, end, 1000))
+        assert emitted[rows[1]["tid"]] == [start + 2000, start + 4000]
+    finally:
+        ops.stop()
+        assert ops.wait(20)
+
+
+@pytest.mark.skipif(not WORKER.is_file(), reason="Worker 필요")
 def test_raw_vin_mode_cannot_resume_trip_with_previous_pseudonym(tmp_path):
     reg = registry(tmp_path)
     info, row = first_trip(reg)

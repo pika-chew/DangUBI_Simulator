@@ -909,13 +909,22 @@ def operations_start(body: StartOperation):
 
 @app.post("/api/operations/settings/apply", status_code=202)
 def operations_apply_settings(body: StartOperation):
-    """실행 중 설정 변경: 정상 중단 뒤 새 설정으로 자동 시작한다."""
+    """운영 설정을 변경한다. 실행 구성이 달라지면 정상 중단 후 자동 시작한다."""
     settings, profile = prepare_operation(body)
     try:
         operation().apply_settings(settings, profile)
     except RuntimeError as error:
         raise HTTPException(409, detail=str(error)) from error
     return operation().status()
+
+
+@app.post("/api/operations/settings/live", status_code=202)
+def operations_apply_live_settings(body: StartOperation):
+    try:
+        effective_date = operation().apply_settings(operation_settings(body.settings), live_only=True)
+    except RuntimeError as error:
+        raise HTTPException(409, detail=str(error)) from error
+    return {"effective_date": effective_date}
 
 
 @app.post("/api/operations/settings/cancel")

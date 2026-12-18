@@ -85,6 +85,19 @@ def test_focus_reservation_preserves_running_session_and_waits_before_planning(t
         assert planner.for_day(DAY).settings.traffic_focus is None
         assert planner.for_day(next_day).settings.traffic_focus == focus
         assert ops.schedule_focus(None) == (next_day + timedelta(days=1)).isoformat()
+        change_day = next_day + timedelta(days=1)
+        adjusted = settings.model_copy(update={"day_off_probability": 0.4, "departure_jitter_minutes": 45,
+                                               "traffic_focus": None})
+        assert ops.apply_settings(adjusted, live_only=True) == change_day.isoformat()
+        assert planner.for_day(next_day).settings.day_off_probability == 1
+        assert planner.for_day(change_day).settings.day_off_probability == 0.4
+        assert planner.for_day(change_day).settings.departure_jitter_minutes == 45
+        assert ops.status()["settings"]["day_off_probability"] == 1
+        stored = reg.operation()
+        assert stored["planned_through"] == change_day.isoformat()
+        assert stored["schedule_changes"][change_day.isoformat()]["day_off_probability"] == 0.4
+        assert ops.effective_settings(stored, midnight_ms(change_day))["day_off_probability"] == 0.4
+        assert (ops.thread, ops.job) == session
     finally:
         if ops.running():
             ops.stop(force=True)

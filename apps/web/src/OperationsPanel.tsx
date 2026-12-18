@@ -4,7 +4,7 @@ import {api,type Message} from "./SimulationTools";
 import {OperationVehicleView} from "./OperationVehicleView";
 import {FocusEditor,FocusReportView} from "./FocusEditor";
 import type {FocusReport} from "./trafficFocus";
-import {currentOperationSchedule,defaultOperationSettings,defaultRegister,eventLabels,formatKST,kstDay,legacyOperationSchedule,operationState,patternLabels,recoveryDiff,registerIssues,settingIssues,stopExplanation,
+import {currentOperationSchedule,defaultOperationSettings,defaultRegister,eventLabels,formatKST,kstDay,legacyOperationSchedule,operationState,patternLabels,recoveryDiff,registerIssues,settingIssues,settingLabels,stopExplanation,
   type OperationSettings,type OperationStatus,type RegisterInput} from "./operationsView";
 
 type Vehicle={id:number;vin?:string|null;vin_masked:string;pseudonym:string|null;status:string;status_label:string;pattern:string;anomaly_eligible:boolean;registered_at:string};
@@ -90,7 +90,8 @@ export function OperationsPanel({onActivity,renderMessages}:{onActivity:(text:st
     if(!status)return;
     if(!settingsLoaded){
       const queued=status.running?status.focus_schedule?.filter(item=>item.pending).at(-1):undefined;
-      if(status.settings)setSettings({...defaultOperationSettings,...status.settings,...(queued?{traffic_focus:queued.traffic_focus}:{}),
+      const schedule=status.running?status.settings_schedule?.at(-1):undefined;
+      if(status.settings)setSettings({...defaultOperationSettings,...status.settings,...schedule?.settings,...(queued?{traffic_focus:queued.traffic_focus}:{}),
         schedule_version:status.running?status.settings.schedule_version??legacyOperationSchedule:currentOperationSchedule});
       setSettingsLoaded(true);
     }
@@ -123,13 +124,22 @@ export function OperationsPanel({onActivity,renderMessages}:{onActivity:(text:st
   const change=status?.pending_settings??null;
   const waiting=change?.state==="waiting"||change?.state==="starting";
   const canReset=!!status&&!running&&status.state==="stopped"&&!waiting;
-  const changes=running&&status?.settings?recoveryDiff(settings,{...defaultOperationSettings,schedule_version:legacyOperationSchedule,...status.settings}):[];
+  const currentSettings:OperationSettings={...defaultOperationSettings,schedule_version:legacyOperationSchedule,...status?.settings};
+  const queuedSchedule=status?.settings_schedule?.at(-1);
+  const desiredSettings={...currentSettings,...queuedSchedule?.settings};
+  const restartKeys=["transport","client_count","duration_cap_days","vehicle_count","generation_workers","schedule_version"] as const;
+  const restartChanges=restartKeys.filter(key=>settings[key]!==currentSettings[key]).map(key=>settingLabels[key]);
+  const restartChanged=restartChanges.length>0;
+  const liveChanged=running&&recoveryDiff(settings,desiredSettings).some(name=>
+    name!==settingLabels.traffic_focus&&!restartKeys.some(key=>name===settingLabels[key]));
+  const liveSettings={...settings,transport:currentSettings.transport,client_count:currentSettings.client_count,
+    duration_cap_days:currentSettings.duration_cap_days,vehicle_count:currentSettings.vehicle_count,
+    generation_workers:currentSettings.generation_workers,schedule_version:currentSettings.schedule_version};
   const queuedFocus=status?.focus_schedule?.filter(item=>item.pending)??[];
   const lastQueuedFocus=queuedFocus.at(-1);
   const focusChanged=running&&status?.settings&&recoveryDiff(settings,{
     ...settings,traffic_focus:lastQueuedFocus?lastQueuedFocus.traffic_focus:status.settings.traffic_focus,
   }).length>0;
-  const restartChanged=changes.some(name=>name!=="운행 집중 시간대");
   const focusNow=status?.live?.focus??null;
   const live=status?.live?.result;
   const totals=status?.totals?.[status?.settings?.transport??settings.transport];
@@ -155,7 +165,7 @@ export function OperationsPanel({onActivity,renderMessages}:{onActivity:(text:st
     <section className="card"><div className="panel-heading"><div><h2>운영 상태</h2><p className="note">{operationState(status)}{status?.live?.recovering?" · 확인 지점부터 복구 중":""}</p></div>
       <div className="schedule-actions">
         {running
-          ?<button className="primary" disabled={busy||waiting||!restartChanged||basicIssues.length>0||!!status?.live?.stopping||(settings.transport==="mqtt"&&!confirmMqtt)} onClick={()=>void act("설정 적용",()=>api("/api/operations/settings/apply",{settings:{...settings,traffic_focus:status?.settings?.traffic_focus??null},confirm_mqtt:confirmMqtt}),"설정 변경 요청 · 진행 중 운행을 마치면 새 설정으로 자동 시작합니다")}>설정 적용(자동 재시작)</button>
+          ?<button className="primary" disabled={busy||waiting||!restartChanged||basicIssues.length>0||!!status?.live?.stopping||(settings.transport==="mqtt"&&!confirmMqtt)} onClick={()=>void act("설정 적용",()=>api("/api/operations/settings/apply",{settings:{...settings,traffic_focus:currentSettings.traffic_focus},confirm_mqtt:confirmMqtt}),"설정 변경 요청 · 진행 중 운행을 마치면 새 설정으로 자동 시작합니다")}>설정 적용(자동 재시작)</button>
           :<button className="primary" disabled={busy||!status||waiting||setIssues.length>0||recoveryIssues.length>0||(recovery!==null&&!recovery.settings)||(settings.transport==="mqtt"&&!confirmMqtt)} onClick={()=>void act("운영 시작",()=>api("/api/operations/start",{settings,confirm_mqtt:confirmMqtt}),"상시 운영 시작")}>운영 시작</button>}
         <button disabled={busy||!running||status?.state==="stopping"||status?.state==="pausing"} onClick={()=>void act("운영 시각 제어",()=>api(status?.state==="paused"?"/api/operations/resume":"/api/operations/pause",{}))}>{status?.state==="paused"?"운영 재개":"일시중지"}</button>
         <button disabled={busy||!running||!!status?.live?.stopping} onClick={()=>void act("정상 중단",()=>api("/api/operations/stop",{force:false}),"정상 중단 요청 · 진행 중 운행을 마치고 멈춥니다")}>정상 중단</button>
@@ -180,13 +190,13 @@ export function OperationsPanel({onActivity,renderMessages}:{onActivity:(text:st
       {change&&<div className="context-note" role="status"><b>{change.state==="blocked"?"설정 변경 · 자동 재시작 안 함":"설정 변경 대기 · 자동 재시작"}</b>
         <p>바뀐 항목: {change.changed.join(", ")}. {change.state==="blocked"?change.reason:change.state==="starting"?"새 설정으로 시작하고 있습니다.":`진행 중 운행${status?.live?.driving_now?` ${status.live.driving_now.toLocaleString()}대`:""}을 마치면 새 설정으로 자동 시작합니다. 멈춘 가상 시각에서 이어 갑니다.`}</p>
         {change.state!=="starting"&&<button disabled={busy} onClick={()=>void act("설정 변경 취소",()=>api("/api/operations/settings/cancel",{}),change.state==="blocked"?"설정 변경 대기를 정리했습니다":"자동 재시작 취소 · 정상 중단 후 멈춘 상태로 둡니다")}>{change.state==="blocked"?"대기 정리":"자동 재시작 취소"}</button>}</div>}
-      {running&&!change&&changes.length>0&&<p className="context-note">입력한 설정이 실행 중 설정과 다릅니다: {changes.join(", ")}. ‘설정 적용(자동 재시작)’을 누르면 진행 중 운행을 마친 뒤 새 설정으로 자동 시작합니다.</p>}
+      {running&&!change&&restartChanged&&<p className="context-note">재시작이 필요한 변경 · {restartChanges.join(", ")}</p>}
       {stopExplanation(status)&&<p className="context-note">{stopExplanation(status)}</p>}
       {recovery&&<div className="context-note" role="status"><b>복구 대기 운행 {recovery.trips.toLocaleString()}건</b>
-        <p>비정상 종료(강제 중단·오류·서버 종료) 때 보내던 운행입니다. 운영을 시작하면 확인된 메시지 다음부터 먼저 이어 보내며, 그 운행을 만든 당시 설정으로만 시작할 수 있습니다.</p>
+        <p>비정상 종료(강제 중단·오류·서버 종료) 때 보내던 운행입니다. 각 운행에 기록된 주기와 이상 이벤트 설정으로 확인된 메시지 다음부터 이어 보냅니다.</p>
         {!recovery.settings?<p>당시 설정 기록이 없어 이어 보낼 수 없습니다.</p>
           :recoveryIssues.length?<p>현재 입력이 당시 설정과 다릅니다: {recoveryIssues.join(", ")}. <button disabled={busy} onClick={()=>{setSettings({...defaultOperationSettings,schedule_version:legacyOperationSchedule,...recovery.settings!});setConfirmMqtt(false);}}>당시 설정 불러오기</button></p>
-          :<p>현재 입력이 당시 설정과 같습니다. 복구가 끝난 뒤 다음 시작부터 설정을 바꿀 수 있습니다.</p>}</div>}
+          :<p>현재 입력으로 복구를 시작할 수 있습니다.</p>}</div>}
       {status?.window_end_ms!=null&&<p className="note">가상 운영 종료 예정 · {formatKST(status.window_end_ms)} KST</p>}
       {running&&status?.live?.stopping&&<p className="context-note" role="status">
         {status.live.stop_estimate_ms!=null
@@ -218,14 +228,14 @@ export function OperationsPanel({onActivity,renderMessages}:{onActivity:(text:st
       <RecentTransmissionsPanel/>
     </section>
 
-    <section className="card"><div className="panel-heading"><h2>운영 설정</h2><InfoHint label="운영 설정" text="실행 중에는 고정됩니다. 실행 중에 바꾸고 ‘설정 적용(자동 재시작)’을 누르면 진행 중 운행을 마친 뒤 새 설정으로 자동 시작합니다."/></div>
+    <section className="card"><div className="panel-heading"><h2>운영 설정</h2><InfoHint label="운영 설정" text="일정, Microtrip 주기, 이상 이벤트는 MQTT 연결을 유지하며 적용할 수 있습니다. Client 수 등 실행 구성을 바꾸면 진행 중 운행을 마친 뒤 자동으로 재시작합니다."/></div>
       <fieldset disabled={busy||waiting} className="schedule-fieldset"><div className="fields">
         <label><span className="label-line">전송 방식 <InfoHint label="전송 방식" text="송신 없는 생성은 외부로 보내지 않습니다. 실제 MQTT는 서버 운영 프로필이 필요합니다. 실제 전송에는 Vault 가명 VIN을 사용합니다."/></span><select value={settings.transport} onChange={e=>{setSettings({...settings,transport:e.target.value as OperationSettings["transport"]});setConfirmMqtt(false);}}><option value="dry_run">송신 없는 생성</option><option value="mqtt">실제 MQTT 송신</option></select></label>
         <label><span className="label-line">Microtrip 주기 (초)</span>{num(settings.interval_ms/1000,n=>setSettings({...settings,interval_ms:Math.round(n*1000)}),1,60)}</label>
         <label><span className="label-line">Client 수 <InfoHint label="Client 수" text="연결 풀 크기입니다. 차량은 차량 수가 가장 적은 Client에 배정합니다." range="1~25,000 · 서버 상한 별도"/></span>{num(settings.client_count,n=>setSettings({...settings,client_count:n}),1,25000)}</label>
         <label><span className="label-line">가상 운영 기간 (일) <InfoHint label="가상 운영 기간" text="새 운영 기간을 정할 때 적용합니다. 기존 기간이 남아 있는 상태에서 재시작하면 표시된 종료 예정 시각까지 이어집니다." range="1~30일 · 기본 7일"/></span>{num(settings.duration_cap_days,n=>setSettings({...settings,duration_cap_days:n}),1,30)}</label>
         <label><span className="label-line">운영 차량 수 <InfoHint label="운영 차량 수" text="저장된 차량 명부에서 등록 순서로 선택합니다. 비워 두면 준비된 차량을 최대 20,000대까지 사용합니다." range="1~20,000대"/></span><input type="number" min={1} max={20000} placeholder="최대 20,000대" value={settings.vehicle_count??""} onChange={e=>setSettings({...settings,vehicle_count:e.target.value===""?null:Number(e.target.value)})}/></label>
-        <label><span className="label-line">하루 미운행 확률 (%) <InfoHint label="하루 미운행 확률" text="정상 중단 후 새 설정으로 시작하면 가상 시각 이후의 새 운행에 적용합니다. 이미 참여 중인 차량은 같은 날의 남은 일정에도 적용할 수 있습니다."/></span>{pct(settings.day_off_probability,n=>setSettings({...settings,day_off_probability:n}))}</label>
+        <label><span className="label-line">하루 미운행 확률 (%) <InfoHint label="하루 미운행 확률" text="무중단 적용 시 일정 배정을 시작하지 않은 다음 가상 날짜부터 반영합니다."/></span>{pct(settings.day_off_probability,n=>setSettings({...settings,day_off_probability:n}))}</label>
         <label><span className="label-line">주말 운행 참여 확률 (%)</span>{pct(settings.weekend_activity_probability,n=>setSettings({...settings,weekend_activity_probability:n}))}</label>
       </div>
       <details className="schedule-advanced"><summary>고급 운영 설정</summary><div className="fields">
@@ -235,6 +245,16 @@ export function OperationsPanel({onActivity,renderMessages}:{onActivity:(text:st
         <label><span className="label-line">이상 이벤트 강도</span><select value={settings.anomaly_intensity} onChange={e=>setSettings({...settings,anomaly_intensity:e.target.value as OperationSettings["anomaly_intensity"]})}><option value="low">낮음</option><option value="medium">보통</option><option value="high">높음</option></select></label>
         <label><span className="label-line">생성 Worker</span><select value={settings.generation_workers} onChange={e=>setSettings({...settings,generation_workers:Number(e.target.value)})}><option value={1}>1개</option><option value={2}>2개</option><option value={4}>4개</option></select></label>
       </div></details>
+      {running&&<div className="focus-preview-controls">
+        <button type="button" disabled={busy||waiting||!liveChanged||basicIssues.length>0||!!status?.live?.stopping}
+          onClick={()=>void act("운영 설정 무중단 적용",async()=>{
+            const result=await api<{effective_date:string|null}>("/api/operations/settings/live",
+              {settings:{...liveSettings,traffic_focus:lastQueuedFocus?lastQueuedFocus.traffic_focus:currentSettings.traffic_focus}});
+            setNotice(result.effective_date?`일정 변경 예약 · 가상 날짜 ${result.effective_date}부터 적용`:"변경된 생성 설정을 새 Trip부터 적용합니다.");
+          })}>설정 무중단 적용</button>
+        <p className="note">일정은 배정 전인 다음 가상 날짜부터, Microtrip 주기와 이상 이벤트는 새 Trip부터 적용합니다.</p>
+        {queuedSchedule&&<p className="context-note">일정 변경 예약 · 가상 날짜 {queuedSchedule.date}부터 적용</p>}
+      </div>}
       <details className="schedule-advanced" open={!!settings.traffic_focus||queuedFocus.length>0}><summary>운행 집중 시간대</summary>
         <FocusEditor value={settings.traffic_focus} onChange={next=>{setSettings({...settings,traffic_focus:next});setFocusPreview(null);}}/>
         {settings.traffic_focus&&<div className="focus-preview-controls">
@@ -317,6 +337,10 @@ function describe(e:OperationEvent):string {
   if(e.kind==="start")return `${d.transport==="mqtt"?"MQTT":"송신 없는 생성"}${d.recovering?" · 확인 지점부터 복구":""}`;
   if(e.kind==="stopping"||e.kind==="graceful_stop")return String(d.reason??"");
   if(e.kind==="abnormal_stop")return `${d.error??"강제 중단"}${d.cleanup_hold?` · 정리 보류 ${d.cleanup_hold}대`:""}`;
+  if(e.kind==="live_settings_applied"){
+    const changed=Array.isArray(d.changed)?d.changed.join(", "):"";
+    return d.effective_date?`${changed} · 일정 적용일 ${d.effective_date}`:`${changed} · 새 Trip부터`;
+  }
   if(e.kind==="recover_trip"||e.kind==="removed"||e.kind==="cleanup_loss")return `차량 ${d.vehicle_id}`;
   return "";
 }

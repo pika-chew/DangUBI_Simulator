@@ -32,7 +32,7 @@ DAY_PREPARATION_MS = 120000
 
 
 class OperationSettings(BaseModel):
-    """운영 시작 전에 정하고 세션 동안 고정한다. 다음 시작부터 바꿀 수 있다."""
+    """상시 운영의 시작 설정과 운행 중 변경 가능한 설정."""
     model_config = ConfigDict(extra="forbid")
     transport: str = Field(default="dry_run", pattern="^(dry_run|mqtt)$")
     schedule_version: Literal["operations-plan-1", "operations-plan-2"] = PLAN_VERSION
@@ -166,9 +166,13 @@ def upcoming(settings: OperationSettings, seed, vehicle_id: int, fixed: dict, st
         day += timedelta(days=1)
 
 
+DAILY_SETTING_KEYS = ("daily_variation_percent", "departure_jitter_minutes", "day_off_probability",
+                      "weekend_activity_probability")
+TRIP_SETTING_KEYS = ("interval_ms", "anomaly_events_per_hour", "anomaly_intensity")
+
+
 def focus_digest(settings: OperationSettings) -> str:
     """날짜별 집중 결과를 고정 저장할 때의 설정 지문(하루 배정에 영향을 주는 항목만)."""
-    keys = ("daily_variation_percent", "departure_jitter_minutes", "day_off_probability", "weekend_activity_probability")
     focus = settings.traffic_focus.model_dump() if settings.traffic_focus else None
     if focus:
         for window in focus["windows"]:
@@ -177,7 +181,7 @@ def focus_digest(settings: OperationSettings) -> str:
             if not window["allow_idle_trips"]:
                 window.pop("allow_idle_trips")
     data = {"version": FOCUS_VERSION, "plan": settings.schedule_version, "focus": focus,
-            **{k: getattr(settings, k) for k in keys}}
+            **{k: getattr(settings, k) for k in DAILY_SETTING_KEYS}}
     return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
 
@@ -224,32 +228,47 @@ class FocusPlanner:
         return {int(k): v for k, v in report["ps"].items()} if report else {}
 
 
+def change_date(changes, day):
+    return max((key for key in changes if key <= day.isoformat()), default=None)
+
+
 def focus_on_date(default, changes, day):
-    effective = max((key for key in changes if key <= day.isoformat()), default=None)
+    effective = change_date(changes, day)
     return changes[effective] if effective else default
 
 
 class OperationFocusCalendar(FocusPlanner):
     """실행 중 날짜별 설정을 선택하고, 이미 조회한 날짜의 설정을 고정한다."""
 
-    def __init__(self, settings, seed, store, changes):
+    def __init__(self, settings, seed, store, changes, schedule_changes=None, planned_through=None):
         super().__init__(settings, seed, store)
         self.changes = changes
+        self.schedule_changes = schedule_changes or {}
         self.lock = Lock()
-        self.planned_through = date.min
+        self.planned_through = date.fromisoformat(planned_through) if planned_through else date.min
         self.planners = {}
 
     def for_day(self, day, *, seal=True):
         with self.lock:
-            if seal:
-                self.planned_through = max(self.planned_through, day)
-            effective = max((key for key in self.changes if key <= day.isoformat()), default=None)
-            if effective is None:
+            if seal and day > self.planned_through:
+                if self.store:
+                    self.store.update_operation(planned_through=day.isoformat())
+                self.planned_through = day
+            focus_date = change_date(self.changes, day)
+            schedule_date = change_date(self.schedule_changes, day)
+            effective = (focus_date, schedule_date)
+            if effective == (None, None):
                 return self
             if effective not in self.planners:
-                value = self.changes[effective]
-                focus = TrafficFocus.model_validate(value) if value else None
-                child = FocusPlanner(self.settings.model_copy(update={"traffic_focus": focus}), self.seed, self.store)
+                updates = dict(self.schedule_changes[schedule_date]) if schedule_date else {}
+                if focus_date:
+                    value = self.changes[focus_date]
+                    updates["traffic_focus"] = TrafficFocus.model_validate(value) if value else None
+                child = FocusPlanner(self.settings.model_copy(update=updates), self.seed, self.store)
                 child.fleet = self.fleet
                 self.planners[effective] = child
             return self.planners[effective]
+
+    def forget_planners_from(self, key):
+        self.planners = {dates: planner for dates, planner in self.planners.items()
+                         if all(day is None or day < key for day in dates)}

@@ -25,6 +25,7 @@ export type OperationStatus={state:"stopped"|"running"|"pausing"|"paused"|"stopp
   registry:RegistrySummary;recovery?:{trips:number;settings:OperationSettings|null}|null;
   totals?:Record<OperationSettings["transport"],OperationTotals>;
   focus_schedule?:{date:string;pending:boolean;traffic_focus:TrafficFocus|null}[];
+  settings_schedule?:{date:string;settings:Partial<OperationSettings>}[];
   pending_settings?:{state:"waiting"|"starting"|"blocked";changed:string[];reason:string|null;requested_at:string;settings:OperationSettings}|null};
 
 export const defaultOperationSettings:OperationSettings={transport:"dry_run",schedule_version:currentOperationSchedule,interval_ms:2000,client_count:500,duration_cap_days:7,vehicle_count:null,
@@ -37,7 +38,7 @@ export const patternLabels:Record<string,string>={commute:"출퇴근형",daytime
 export const eventLabels:Record<string,string>={start:"운영 시작",stopping:"정상 중단 시작",graceful_stop:"정상 중단 완료",abnormal_stop:"비정상 종료",
   operation_reset:"운영 초기화",
   vehicle_reinstated:"제외 차량 재편입",vehicle_deleted:"제외 차량 영구 삭제",
-  paused:"일시중지",resumed:"재개",settings_change:"설정 변경 요청",settings_restarted:"새 설정으로 자동 재시작",settings_restart_blocked:"자동 재시작 안 함",settings_change_cancelled:"설정 변경 취소",focus_scheduled:"집중 설정 예약",recover_trip:"운행 복구(중복 가능 구간)",memory_warning:"메모리 경고",removed:"차량 제외 완료",cleanup_loss:"손실 기록 후 제외"};
+  paused:"일시중지",resumed:"재개",settings_change:"설정 변경 요청",settings_restarted:"새 설정으로 자동 재시작",settings_restart_blocked:"자동 재시작 안 함",settings_change_cancelled:"설정 변경 취소",focus_scheduled:"집중 설정 예약",live_settings_applied:"운영 설정 무중단 적용",recover_trip:"운행 복구(중복 가능 구간)",memory_warning:"메모리 경고",removed:"차량 제외 완료",cleanup_loss:"손실 기록 후 제외"};
 
 const within=(value:number,min:number,max:number,integer=true)=>Number.isFinite(value)&&value>=min&&value<=max&&(!integer||Number.isInteger(value));
 
